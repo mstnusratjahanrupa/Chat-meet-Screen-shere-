@@ -1,4 +1,4 @@
-export type VoiceGender = 'male' | 'female';
+export type VoiceGender = 'natural' | 'female';
 
 export interface ModulatedMicSession {
   stream: MediaStream;
@@ -8,18 +8,66 @@ export interface ModulatedMicSession {
   stop: () => Promise<void>;
 }
 
-const CYCLE_SECONDS = 0.085;
-const BASE_DELAY_SECONDS = 0.005;
+// 42ms ultra-short cycle keeps delay separation <= 6.3ms (~3ms avg),
+// completely eliminating double-voice slapback echo and robotic grain.
+const CYCLE_SECONDS = 0.042;
+const BASE_DELAY_SECONDS = 0.002;
 
 /**
- * Dual-delay-line overlap-add pitch shifter (Jungle algorithm) + vocal formant EQ.
- * Runs entirely on Web Audio native C++ audio nodes for ultra-low (~15ms) latency and compatibility
- * across Android WebView, Chrome, Safari, and Firefox.
- *
- * - 'male'   (App -> Website): shifts pitch down (~0.72x, -5.7 semitones) + warm chest resonance
- * - 'female' (Website -> App): shifts pitch up (~1.36x, +5.3 semitones) + bright vocal clarity
+ * Direct default natural microphone capture with WebRTC hardware AEC/NS/AGC intact.
+ * Used on the Android App side so spoken voice reaches the Website crystal clear
+ * with zero thick distortion and full speaker-to-mic echo cancellation.
+ */
+export async function createNaturalMicStream(): Promise<ModulatedMicSession> {
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    throw new Error('Microphone capture is unavailable in this browser.');
+  }
+
+  const stream = await navigator.mediaDevices.getUserMedia({
+    audio: {
+      echoCancellation: true,
+      noiseSuppression: true,
+      autoGainControl: true,
+      channelCount: 1,
+    },
+    video: false,
+  });
+
+  const [track] = stream.getAudioTracks();
+  let muted = false;
+  let stopped = false;
+
+  return {
+    stream,
+    track,
+    isMuted: () => muted,
+    setMuted: (nextMuted: boolean) => {
+      muted = nextMuted;
+      for (const t of stream.getAudioTracks()) {
+        t.enabled = !nextMuted;
+      }
+    },
+    stop: async () => {
+      if (stopped) return;
+      stopped = true;
+      for (const t of stream.getTracks()) {
+        t.stop();
+      }
+    },
+  };
+}
+
+/**
+ * Clean, subtle real-time Female voice processor for Website -> App conversation:
+ * - Natural +2.4 semitone lift (1.15x) avoids cartoon/chipmunk sound
+ * - 3ms average grain delay eliminates double-sound / metallic echo
+ * - Unity gain (1.0) without aggressive compressor prevents room noise pumping
  */
 export async function createModulatedMicStream(mode: VoiceGender): Promise<ModulatedMicSession> {
+  if (mode === 'natural') {
+    return createNaturalMicStream();
+  }
+
   if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
     throw new Error('Microphone capture is unavailable in this browser.');
   }
@@ -46,22 +94,20 @@ export async function createModulatedMicStream(mode: VoiceGender): Promise<Modul
   const source = ctx.createMediaStreamSource(rawStream);
   const destination = ctx.createMediaStreamDestination();
 
-  // Pre-filter removes low-frequency handling thumps before pitch shifting
+  // Remove low-end rumble and room hum before processing
   const preHighPass = ctx.createBiquadFilter();
   preHighPass.type = 'highpass';
-  preHighPass.frequency.value = mode === 'female' ? 120 : 70;
+  preHighPass.frequency.value = 140;
   preHighPass.Q.value = 0.7;
 
-  // Compute exact delay sweep depth W = |1 - R| * T
-  const isDownShift = mode === 'male';
-  const pitchRatio = isDownShift ? 0.72 : 1.36;
-  const sweepDepth = Math.abs(1 - pitchRatio) * CYCLE_SECONDS;
+  // Natural gentle female pitch (+2.4 semitones) without chipmunk distortion
+  const pitchRatio = 1.15;
+  const sweepDepth = (pitchRatio - 1) * CYCLE_SECONDS;
 
   const sampleRate = ctx.sampleRate;
   const cycleSamples = Math.max(256, Math.round(CYCLE_SECONDS * sampleRate));
   const halfSamples = Math.floor(cycleSamples / 2);
 
-  // Create phase-locked ramp & raised-sine crossfade buffers (180 deg offset)
   const modBuffer1 = ctx.createBuffer(1, cycleSamples, sampleRate);
   const modBuffer2 = ctx.createBuffer(1, cycleSamples, sampleRate);
   const fadeBuffer1 = ctx.createBuffer(1, cycleSamples, sampleRate);
@@ -74,7 +120,7 @@ export async function createModulatedMicStream(mode: VoiceGender): Promise<Modul
 
   for (let i = 0; i < cycleSamples; i++) {
     const phi = i / cycleSamples;
-    const ramp = isDownShift ? phi : 1 - phi;
+    const ramp = 1 - phi;
     const fade = Math.sin(Math.PI * phi);
 
     m1[i] = ramp;
@@ -82,7 +128,7 @@ export async function createModulatedMicStream(mode: VoiceGender): Promise<Modul
 
     const j = (i + halfSamples) % cycleSamples;
     const phi2 = j / cycleSamples;
-    m2[i] = isDownShift ? phi2 : 1 - phi2;
+    m2[i] = 1 - phi2;
     f2[i] = Math.sin(Math.PI * phi2);
   }
 
@@ -107,9 +153,9 @@ export async function createModulatedMicStream(mode: VoiceGender): Promise<Modul
   const modDepthGain2 = ctx.createGain();
   modDepthGain2.gain.value = sweepDepth;
 
-  const delay1 = ctx.createDelay(0.5);
+  const delay1 = ctx.createDelay(0.2);
   delay1.delayTime.value = BASE_DELAY_SECONDS;
-  const delay2 = ctx.createDelay(0.5);
+  const delay2 = ctx.createDelay(0.2);
   delay2.delayTime.value = BASE_DELAY_SECONDS;
 
   const fadeGain1 = ctx.createGain();
@@ -139,53 +185,30 @@ export async function createModulatedMicStream(mode: VoiceGender): Promise<Modul
   fadeGain1.connect(mixBus);
   fadeGain2.connect(mixBus);
 
-  // Gender-specific formant EQ shaping
-  const formantFilter1 = ctx.createBiquadFilter();
-  const formantFilter2 = ctx.createBiquadFilter();
+  // Subtle clean vocal EQ (no aggressive noise-boosting compressor)
+  const chestTrim = ctx.createBiquadFilter();
+  chestTrim.type = 'peaking';
+  chestTrim.frequency.value = 165;
+  chestTrim.Q.value = 0.9;
+  chestTrim.gain.value = -2.5;
+
+  const clarityPresence = ctx.createBiquadFilter();
+  clarityPresence.type = 'peaking';
+  clarityPresence.frequency.value = 2700;
+  clarityPresence.Q.value = 0.85;
+  clarityPresence.gain.value = 2.5;
+
   const smoothingLowPass = ctx.createBiquadFilter();
-
-  if (mode === 'female') {
-    formantFilter1.type = 'peaking';
-    formantFilter1.frequency.value = 2400;
-    formantFilter1.Q.value = 0.9;
-    formantFilter1.gain.value = 4.0;
-
-    formantFilter2.type = 'peaking';
-    formantFilter2.frequency.value = 210;
-    formantFilter2.Q.value = 1.0;
-    formantFilter2.gain.value = -3.0;
-
-    smoothingLowPass.type = 'lowpass';
-    smoothingLowPass.frequency.value = 7600;
-  } else {
-    formantFilter1.type = 'peaking';
-    formantFilter1.frequency.value = 155;
-    formantFilter1.Q.value = 0.9;
-    formantFilter1.gain.value = 4.5;
-
-    formantFilter2.type = 'highshelf';
-    formantFilter2.frequency.value = 3200;
-    formantFilter2.gain.value = -2.5;
-
-    smoothingLowPass.type = 'lowpass';
-    smoothingLowPass.frequency.value = 6800;
-  }
-
-  const compressor = ctx.createDynamicsCompressor();
-  compressor.threshold.value = -20;
-  compressor.knee.value = 12;
-  compressor.ratio.value = 4;
-  compressor.attack.value = 0.005;
-  compressor.release.value = 0.15;
+  smoothingLowPass.type = 'lowpass';
+  smoothingLowPass.frequency.value = 6800;
 
   const masterGain = ctx.createGain();
-  masterGain.gain.value = 1.35;
+  masterGain.gain.value = 1.0;
 
-  mixBus.connect(formantFilter1);
-  formantFilter1.connect(formantFilter2);
-  formantFilter2.connect(smoothingLowPass);
-  smoothingLowPass.connect(compressor);
-  compressor.connect(masterGain);
+  mixBus.connect(chestTrim);
+  chestTrim.connect(clarityPresence);
+  clarityPresence.connect(smoothingLowPass);
+  smoothingLowPass.connect(masterGain);
   masterGain.connect(destination);
 
   const startAt = ctx.currentTime + 0.015;
@@ -210,7 +233,7 @@ export async function createModulatedMicStream(mode: VoiceGender): Promise<Modul
       if (processedTrack) {
         processedTrack.enabled = !nextMuted;
       }
-      masterGain.gain.setTargetAtTime(nextMuted ? 0 : 1.35, ctx.currentTime, 0.015);
+      masterGain.gain.setTargetAtTime(nextMuted ? 0 : 1.0, ctx.currentTime, 0.015);
     },
     stop: async () => {
       if (stopped) return;

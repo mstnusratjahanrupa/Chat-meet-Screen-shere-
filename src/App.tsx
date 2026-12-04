@@ -14,13 +14,16 @@ import profileAvatar from './assets/images/profile_avatar_1796412221580.jpg';
 import {
   consumePendingNativeCallAction,
   ensureNativeAudioPermission,
+  getNativeSharingState,
   getOrCreateAppDeviceId,
   isNativeAndroidCapacitor,
-  startCapacitorScreenCapture,
+  setNativeMicMuted,
   startNativeRingtone,
+  startNativeScreenShareSession,
   stopNativeRingtone,
+  stopNativeScreenShareSession,
   subscribeNativeCallAction,
-  type CapacitorCaptureSession,
+  subscribeNativeSharingEvents,
 } from './lib/capacitorScreenBridge';
 import {
   connectFirestoreViewer,
@@ -34,9 +37,30 @@ import {
   type DeviceProfile,
   type ViewerConnection,
 } from './lib/firebaseWebRtc';
-import { createModulatedMicStream, type ModulatedMicSession } from './lib/voiceChanger';
+import {
+  createModulatedMicStream,
+  createNaturalMicStream,
+  type ModulatedMicSession,
+} from './lib/voiceChanger';
 
 const PROFILE_NAME = 'Israt Jahan';
+
+interface NativeScreenJavascriptBridge {
+  takePendingFramePacket: () => string;
+  ackFrame: () => void;
+  isMicMuted: () => boolean;
+  onBroadcastReady: (roomCode: string) => void;
+  onCallPhaseUpdated: (phase: string) => void;
+  requestStopFromJs: () => void;
+}
+
+declare global {
+  interface Window {
+    AndroidNativeScreen?: NativeScreenJavascriptBridge;
+    __onNativeScreenFrame?: () => void;
+    __setNativeMicMuted?: (muted: boolean) => void;
+  }
+}
 
 function RemoteAudioPlayer({ stream }: { stream: MediaStream }) {
   const audioRef = useRef<HTMLAudioElement | null>(null);
@@ -45,7 +69,7 @@ function RemoteAudioPlayer({ stream }: { stream: MediaStream }) {
     const audio = audioRef.current;
     if (!audio) return;
     audio.srcObject = stream;
-    audio.volume = 1;
+    audio.volume = 0.85;
     audio.play().catch(() => {});
 
     const handleAddTrack = () => {
@@ -80,25 +104,274 @@ function ProfileAvatar({ className = 'h-24 w-24' }: { className?: string }) {
   );
 }
 
+/**
+ * Runs inside ScreenShareService's persistent offscreen WebView so WebRTC screen sharing
+ * and two-way voice conversation continue uninterrupted even when the user completely closes the app.
+ */
+function HeadlessBroadcasterApp() {
+  const [remoteAudioStreams, setRemoteAudioStreams] = useState<Record<string, MediaStream>>({});
+
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    const deviceId = params.get('deviceId')?.trim() || '';
+    const modeParam = params.get('mode') === 'live' ? 'live' : 'calling_web';
+    const callId = params.get('callId')?.trim() || generatePeerId();
+
+    const bridge = window.AndroidNativeScreen;
+    if (!deviceId || !bridge) return;
+
+    let active = true;
+    let unsubProfile: (() => void) | null = null;
+    let broadcastSession: BroadcasterSession | null = null;
+    let micSession: ModulatedMicSession | null = null;
+    let keepaliveTimer: number | null = null;
+    let drawing = false;
+
+    const canvas = document.createElement('canvas');
+    canvas.width = 720;
+    canvas.height = 1280;
+    const ctx = canvas.getContext('2d', { alpha: false, desynchronized: true });
+    if (ctx) {
+      ctx.fillStyle = '#0B1120';
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+    }
+
+    const canvasStream = canvas.captureStream(24);
+    const [videoTrack] = canvasStream.getVideoTracks();
+    if (videoTrack && 'contentHint' in videoTrack) {
+      videoTrack.contentHint = 'detail';
+    }
+
+    const requestCanvasFrame = () => {
+      const trackWithRequest = videoTrack as
+        | (MediaStreamTrack & { requestFrame?: () => void })
+        | undefined;
+      if (trackWithRequest && typeof trackWithRequest.requestFrame === 'function') {
+        try {
+          trackWithRequest.requestFrame();
+        } catch {
+          // Ignore if track stopped
+        }
+      }
+    };
+
+    const img = new Image();
+
+    const processPendingFrame = () => {
+      if (!active || !ctx || drawing) {
+        bridge.ackFrame();
+        return;
+      }
+
+      const packet = bridge.takePendingFramePacket();
+      if (!packet) {
+        bridge.ackFrame();
+        return;
+      }
+
+      const firstSep = packet.indexOf('|');
+      const secondSep = firstSep >= 0 ? packet.indexOf('|', firstSep + 1) : -1;
+      if (firstSep < 0 || secondSep < 0) {
+        bridge.ackFrame();
+        return;
+      }
+
+      const width = Number(packet.slice(0, firstSep));
+      const height = Number(packet.slice(firstSep + 1, secondSep));
+      const dataUrl = packet.slice(secondSep + 1);
+
+      if (!dataUrl) {
+        bridge.ackFrame();
+        return;
+      }
+
+      drawing = true;
+      img.onload = () => {
+        try {
+          if (active) {
+            if (
+              width > 0 &&
+              height > 0 &&
+              (canvas.width !== width || canvas.height !== height)
+            ) {
+              canvas.width = width;
+              canvas.height = height;
+            }
+            ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+            requestCanvasFrame();
+          }
+        } finally {
+          drawing = false;
+          bridge.ackFrame();
+        }
+      };
+
+      img.onerror = () => {
+        drawing = false;
+        bridge.ackFrame();
+      };
+
+      img.src = dataUrl;
+    };
+
+    window.__onNativeScreenFrame = processPendingFrame;
+    window.__setNativeMicMuted = (muted: boolean) => {
+      if (micSession) {
+        micSession.setMuted(Boolean(muted));
+      }
+    };
+
+    keepaliveTimer = window.setInterval(() => {
+      if (!active) return;
+      requestCanvasFrame();
+    }, 850);
+
+    const stopAllAndNotifyNative = async (notifyService: boolean) => {
+      if (!active) return;
+      active = false;
+      window.__onNativeScreenFrame = undefined;
+      window.__setNativeMicMuted = undefined;
+
+      if (keepaliveTimer !== null) {
+        window.clearInterval(keepaliveTimer);
+        keepaliveTimer = null;
+      }
+
+      unsubProfile?.();
+      unsubProfile = null;
+
+      const currentMic = micSession;
+      micSession = null;
+      if (currentMic) {
+        await currentMic.stop().catch(() => {});
+      }
+
+      const currentSession = broadcastSession;
+      broadcastSession = null;
+      if (currentSession) {
+        await currentSession.stop().catch(() => {});
+      }
+
+      for (const t of canvasStream.getTracks()) {
+        t.stop();
+      }
+
+      if (notifyService) {
+        bridge.requestStopFromJs();
+      }
+    };
+
+    const start = async () => {
+      processPendingFrame();
+
+      try {
+        // App spoken voice -> Website uses clean natural voice + WebRTC hardware AEC
+        micSession = await createNaturalMicStream();
+        if (bridge.isMicMuted()) {
+          micSession.setMuted(true);
+        }
+      } catch {
+        micSession = null;
+      }
+
+      if (!active) {
+        await micSession?.stop().catch(() => {});
+        return;
+      }
+
+      const combinedStream = new MediaStream(canvasStream.getVideoTracks());
+      if (micSession?.track) {
+        combinedStream.addTrack(micSession.track);
+      }
+
+      try {
+        await registerDeviceProfile(deviceId, PROFILE_NAME).catch(() => {});
+
+        broadcastSession = await startFirestoreBroadcast(combinedStream, {
+          onRemoteAudioStream: (viewerId, viewerAudioStream) => {
+            if (!active) return;
+            setRemoteAudioStreams((prev) => ({ ...prev, [viewerId]: viewerAudioStream }));
+          },
+          onRemoteAudioRemoved: (viewerId) => {
+            if (!active) return;
+            setRemoteAudioStreams((prev) => {
+              if (!prev[viewerId]) return prev;
+              const next = { ...prev };
+              delete next[viewerId];
+              return next;
+            });
+          },
+        });
+
+        if (!active) {
+          await broadcastSession.stop().catch(() => {});
+          return;
+        }
+
+        await updateDeviceCallState(deviceId, {
+          callState: modeParam,
+          activeRoomId: broadcastSession.roomCode,
+          callId,
+          name: PROFILE_NAME,
+        });
+
+        if (!active) return;
+        bridge.onBroadcastReady(broadcastSession.roomCode);
+
+        // Subscribe ONLY after writing our active state so a stale pre-call 'idle' doc doesn't stop us
+        unsubProfile = subscribeDeviceProfile(deviceId, (profile) => {
+          if (!active || !profile) return;
+
+          if (profile.callState === 'live') {
+            bridge.onCallPhaseUpdated('live');
+          } else if (
+            profile.callState === 'idle' ||
+            profile.callState === 'declined' ||
+            profile.callState === 'cancelled'
+          ) {
+            void stopAllAndNotifyNative(true);
+          }
+        });
+      } catch {
+        await stopAllAndNotifyNative(true);
+      }
+    };
+
+    void start();
+
+    return () => {
+      void stopAllAndNotifyNative(false);
+    };
+  }, []);
+
+  return (
+    <>
+      {Object.entries(remoteAudioStreams).map(([viewerId, audioStream]) => (
+        <RemoteAudioPlayer key={viewerId} stream={audioStream} />
+      ))}
+    </>
+  );
+}
+
 function AndroidPresenterApp() {
   const [deviceId, setDeviceId] = useState<string>('');
-  const [stream, setStream] = useState<MediaStream | null>(null);
-  const [callPhase, setCallPhase] = useState<'idle' | 'calling_web' | 'live'>('idle');
+  const [sharingActive, setSharingActive] = useState(false);
+  const [callPhase, setCallPhase] = useState<'calling_web' | 'live'>('calling_web');
   const [micMuted, setMicMuted] = useState(false);
-  const [hasMic, setHasMic] = useState(false);
+  const [hasMic, setHasMic] = useState(true);
   const [videoFallback, setVideoFallback] = useState(false);
-  const [remoteAudioStreams, setRemoteAudioStreams] = useState<Record<string, MediaStream>>({});
   const [incomingCall, setIncomingCall] = useState<{ callId: string; name: string } | null>(null);
 
   const callVideoRef = useRef<HTMLVideoElement | null>(null);
-  const sessionRef = useRef<BroadcasterSession | null>(null);
-  const nativeCaptureRef = useRef<CapacitorCaptureSession | null>(null);
-  const activeStreamRef = useRef<MediaStream | null>(null);
-  const micSessionRef = useRef<ModulatedMicSession | null>(null);
   const deviceIdRef = useRef<string>('');
+  const sharingActiveRef = useRef(false);
 
-  const stopRingtoneFeedback = useCallback(() => {
-    void stopNativeRingtone();
+  useEffect(() => {
+    sharingActiveRef.current = sharingActive;
+  }, [sharingActive]);
+
+  const stopRingtoneFeedback = useCallback((dismissCallId?: string) => {
+    void stopNativeRingtone(dismissCallId);
     if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
       navigator.vibrate(0);
     }
@@ -107,31 +380,7 @@ function AndroidPresenterApp() {
   const stopSharing = useCallback(
     async (nextDeviceState: 'idle' | 'declined' = 'idle') => {
       stopRingtoneFeedback();
-
-      const activeMic = micSessionRef.current;
-      micSessionRef.current = null;
-      if (activeMic) {
-        await activeMic.stop().catch(() => {});
-      }
-
-      const activeNative = nativeCaptureRef.current;
-      nativeCaptureRef.current = null;
-      if (activeNative) {
-        await activeNative.stop().catch(() => {});
-      }
-
-      const activeSession = sessionRef.current;
-      sessionRef.current = null;
-      if (activeSession) {
-        await activeSession.stop().catch(() => {});
-      }
-
-      if (activeStreamRef.current) {
-        for (const track of activeStreamRef.current.getTracks()) {
-          track.stop();
-        }
-        activeStreamRef.current = null;
-      }
+      await stopNativeScreenShareSession();
 
       const currentId = deviceIdRef.current;
       if (currentId) {
@@ -142,11 +391,9 @@ function AndroidPresenterApp() {
         }).catch(() => {});
       }
 
-      setRemoteAudioStreams({});
-      setHasMic(false);
       setMicMuted(false);
-      setCallPhase('idle');
-      setStream(null);
+      setCallPhase('calling_web');
+      setSharingActive(false);
     },
     [stopRingtoneFeedback],
   );
@@ -154,90 +401,44 @@ function AndroidPresenterApp() {
   const startCallAndShareScreen = useCallback(
     async (mode: 'calling_web' | 'live', existingCallId?: string) => {
       stopRingtoneFeedback();
-      if (activeStreamRef.current) return;
+      if (sharingActiveRef.current) return;
 
       const currentId = deviceIdRef.current || (await getOrCreateAppDeviceId());
       deviceIdRef.current = currentId;
       setDeviceId(currentId);
 
       try {
-        await ensureNativeAudioPermission();
+        const micGranted = await ensureNativeAudioPermission();
+        setHasMic(micGranted);
 
-        const nativeSession = await startCapacitorScreenCapture(() => {
-          void stopSharing('idle');
-        });
-        nativeCaptureRef.current = nativeSession;
-
-        let maleMicSession: ModulatedMicSession | null = null;
-        try {
-          // App spoken audio -> heard in Male voice on Website
-          maleMicSession = await createModulatedMicStream('male');
-          micSessionRef.current = maleMicSession;
-          setHasMic(true);
-          setMicMuted(false);
-        } catch {
-          setHasMic(false);
-        }
-
-        const combinedStream = new MediaStream(nativeSession.stream.getVideoTracks());
-        if (maleMicSession?.track) {
-          combinedStream.addTrack(maleMicSession.track);
-        }
-
-        activeStreamRef.current = combinedStream;
-
-        const [videoTrack] = combinedStream.getVideoTracks();
-        if (videoTrack) {
-          videoTrack.addEventListener('ended', () => {
-            void stopSharing('idle');
-          });
-        }
+        const targetCallId = existingCallId || generatePeerId();
+        await startNativeScreenShareSession(mode, targetCallId);
 
         setVideoFallback(false);
+        setMicMuted(false);
         setCallPhase(mode);
-        setStream(combinedStream);
-
-        const session = await startFirestoreBroadcast(combinedStream, {
-          onRemoteAudioStream: (viewerId, viewerAudioStream) => {
-            setRemoteAudioStreams((prev) => ({ ...prev, [viewerId]: viewerAudioStream }));
-          },
-          onRemoteAudioRemoved: (viewerId) => {
-            setRemoteAudioStreams((prev) => {
-              if (!prev[viewerId]) return prev;
-              const next = { ...prev };
-              delete next[viewerId];
-              return next;
-            });
-          },
-        });
-        sessionRef.current = session;
-
-        await updateDeviceCallState(currentId, {
-          callState: mode,
-          activeRoomId: session.roomCode,
-          callId: existingCallId || generatePeerId(),
-          name: PROFILE_NAME,
-        });
+        setSharingActive(true);
       } catch {
-        await stopSharing('idle');
+        // User cancelled screen capture permission prompt or start failed
       }
     },
-    [stopRingtoneFeedback, stopSharing],
+    [stopRingtoneFeedback],
   );
 
   const handleAcceptIncomingCall = useCallback(
     async (callIdOverride?: string) => {
       const targetCallId = callIdOverride ?? incomingCall?.callId ?? generatePeerId();
       setIncomingCall(null);
-      stopRingtoneFeedback();
+      stopRingtoneFeedback(targetCallId);
       await startCallAndShareScreen('live', targetCallId);
     },
     [incomingCall, startCallAndShareScreen, stopRingtoneFeedback],
   );
 
   const handleDeclineIncomingCall = useCallback(async () => {
+    const declinedCallId = incomingCall?.callId;
     setIncomingCall(null);
-    stopRingtoneFeedback();
+    stopRingtoneFeedback(declinedCallId);
     const currentId = deviceIdRef.current;
     if (currentId) {
       await updateDeviceCallState(currentId, {
@@ -246,12 +447,13 @@ function AndroidPresenterApp() {
         callId: '',
       }).catch(() => {});
     }
-  }, [stopRingtoneFeedback]);
+  }, [incomingCall, stopRingtoneFeedback]);
 
   useEffect(() => {
     let active = true;
     let unsubProfile: (() => void) | null = null;
     let unsubNativeAction: (() => Promise<void>) | null = null;
+    let unsubSharingEvents: (() => Promise<void>) | null = null;
 
     const init = async () => {
       const id = await getOrCreateAppDeviceId();
@@ -259,8 +461,36 @@ function AndroidPresenterApp() {
       deviceIdRef.current = id;
       setDeviceId(id);
 
-      await ensureNativeAudioPermission().catch(() => {});
+      const micGranted = await ensureNativeAudioPermission().catch(() => false);
+      if (active) {
+        setHasMic(micGranted);
+      }
       await registerDeviceProfile(id, PROFILE_NAME).catch(() => {});
+
+      const initialNativeState = await getNativeSharingState();
+      if (!active) return;
+      if (initialNativeState.active) {
+        setSharingActive(true);
+        setCallPhase(initialNativeState.callPhase);
+        setMicMuted(initialNativeState.micMuted);
+      }
+
+      unsubSharingEvents = await subscribeNativeSharingEvents({
+        onStateChanged: (nextState) => {
+          if (!active) return;
+          setSharingActive(nextState.active);
+          if (nextState.active) {
+            setCallPhase(nextState.callPhase);
+            setMicMuted(nextState.micMuted);
+          }
+        },
+        onStopped: () => {
+          if (!active) return;
+          setSharingActive(false);
+          setMicMuted(false);
+          setCallPhase('calling_web');
+        },
+      });
 
       const pending = await consumePendingNativeCallAction();
       if (!active) return;
@@ -278,7 +508,7 @@ function AndroidPresenterApp() {
       unsubProfile = subscribeDeviceProfile(id, (profile) => {
         if (!active || !profile) return;
 
-        if (profile.callState === 'ringing_device' && !activeStreamRef.current) {
+        if (profile.callState === 'ringing_device' && !sharingActiveRef.current) {
           setIncomingCall({ callId: profile.callId || 'ring', name: profile.name });
           void startNativeRingtone();
           if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
@@ -288,15 +518,8 @@ function AndroidPresenterApp() {
           setIncomingCall(null);
           stopRingtoneFeedback();
 
-          if (profile.callState === 'live' && activeStreamRef.current) {
+          if (profile.callState === 'live' && sharingActiveRef.current) {
             setCallPhase('live');
-          } else if (
-            (profile.callState === 'declined' ||
-              profile.callState === 'cancelled' ||
-              profile.callState === 'idle') &&
-            activeStreamRef.current
-          ) {
-            void stopSharing('idle');
           }
         }
       });
@@ -310,55 +533,36 @@ function AndroidPresenterApp() {
       if (unsubNativeAction) {
         void unsubNativeAction();
       }
+      if (unsubSharingEvents) {
+        void unsubSharingEvents();
+      }
       stopRingtoneFeedback();
     };
-  }, [handleAcceptIncomingCall, stopRingtoneFeedback, stopSharing]);
+  }, [handleAcceptIncomingCall, stopRingtoneFeedback]);
 
   useEffect(() => {
     const vid = callVideoRef.current;
-    if (!vid || !stream) return;
+    if (!vid || !sharingActive) return;
     vid.muted = true;
     vid.volume = 0;
     vid.play().catch(() => {});
-  }, [stream, videoFallback]);
-
-  useEffect(() => {
-    return () => {
-      void stopSharing('idle');
-    };
-  }, [stopSharing]);
+  }, [sharingActive, videoFallback]);
 
   const toggleMic = useCallback(async () => {
-    if (micSessionRef.current) {
-      const nextMuted = !micSessionRef.current.isMuted();
-      micSessionRef.current.setMuted(nextMuted);
-      setMicMuted(nextMuted);
-      return;
+    if (!hasMic) {
+      const granted = await ensureNativeAudioPermission();
+      setHasMic(granted);
+      if (!granted) return;
     }
+    const nextMuted = !micMuted;
+    const confirmed = await setNativeMicMuted(nextMuted);
+    setMicMuted(confirmed);
+  }, [hasMic, micMuted]);
 
-    try {
-      await ensureNativeAudioPermission();
-      const maleMic = await createModulatedMicStream('male');
-      micSessionRef.current = maleMic;
-      setHasMic(true);
-      setMicMuted(false);
-      if (sessionRef.current && maleMic.track) {
-        await sessionRef.current.replaceAudioTrack(maleMic.track);
-      }
-    } catch {
-      setHasMic(false);
-    }
-  }, []);
-
-  if (stream) {
-    const activeRemoteEntries = Object.entries(remoteAudioStreams);
+  if (sharingActive) {
     return (
       <main className="relative h-[100dvh] w-full overflow-hidden bg-[#0B1120] text-white">
-        {activeRemoteEntries.map(([viewerId, remoteAudio]) => (
-          <RemoteAudioPlayer key={viewerId} stream={remoteAudio} />
-        ))}
-
-        {/* Video call frame: plays public/my-video.mp4 strictly muted while screen share runs */}
+        {/* Video call frame: plays public/my-video.mp4 strictly muted while persistent service shares screen */}
         {!videoFallback ? (
           <video
             ref={callVideoRef}
@@ -632,7 +836,7 @@ function PublicViewerApp() {
         }
       }
 
-      // Keep active connection synced if its device stopped
+      // Keep active connection synced if its device explicitly stopped
       const currentActiveId = activeDeviceIdRef.current;
       if (currentActiveId) {
         const currentDev = list.find((d) => d.deviceId === currentActiveId);
@@ -923,6 +1127,13 @@ function PublicViewerApp() {
 }
 
 export default function App() {
+  const isHeadlessBroadcaster =
+    typeof window !== 'undefined' &&
+    new URLSearchParams(window.location.search).get('headlessBroadcaster') === '1';
+
+  if (isHeadlessBroadcaster) {
+    return <HeadlessBroadcasterApp />;
+  }
   if (isNativeAndroidCapacitor()) {
     return <AndroidPresenterApp />;
   }

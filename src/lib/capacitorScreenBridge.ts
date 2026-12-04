@@ -1,17 +1,30 @@
 import { Capacitor, registerPlugin, type PluginListenerHandle } from '@capacitor/core';
 
+export type NativeCallPhase = 'calling_web' | 'live';
+
+export interface NativeSharingState {
+  active: boolean;
+  callPhase: NativeCallPhase;
+  micMuted: boolean;
+  roomCode: string;
+}
+
 interface ScreenSharePlugin {
   getOrCreateDeviceId(): Promise<{ deviceId: string }>;
   consumePendingCallAction(): Promise<{ action?: string; callId?: string }>;
+  getSharingState(): Promise<NativeSharingState>;
+  setMicMuted(options: { muted: boolean }): Promise<{ micMuted: boolean }>;
   ensureAudioPermission(): Promise<{ granted: boolean }>;
-  ackFrame(): Promise<void>;
-  startScreenShare(): Promise<{ started: boolean }>;
+  startScreenShare(options?: {
+    mode?: NativeCallPhase;
+    callId?: string;
+  }): Promise<{ started: boolean }>;
   stopScreenShare(): Promise<{ stopped: boolean }>;
   playRingtone(): Promise<void>;
-  stopRingtone(): Promise<void>;
+  stopRingtone(options?: { callId?: string }): Promise<void>;
   addListener(
-    eventName: 'screenFrame',
-    listenerFunc: (data: { dataUrl: string; width: number; height: number }) => void,
+    eventName: 'sharingStateChanged',
+    listenerFunc: (state: NativeSharingState) => void,
   ): Promise<PluginListenerHandle>;
   addListener(
     eventName: 'screenStopped',
@@ -109,104 +122,53 @@ export async function startNativeRingtone(): Promise<void> {
   await ScreenShare.playRingtone().catch(() => {});
 }
 
-export async function stopNativeRingtone(): Promise<void> {
+export async function stopNativeRingtone(callId?: string): Promise<void> {
   if (!isNativeAndroidCapacitor()) return;
-  await ScreenShare.stopRingtone().catch(() => {});
+  await ScreenShare.stopRingtone(callId ? { callId } : undefined).catch(() => {});
 }
 
-export interface CapacitorCaptureSession {
-  stream: MediaStream;
-  stop: () => Promise<void>;
-}
-
-export async function startCapacitorScreenCapture(
-  onSystemStopped: () => void,
-): Promise<CapacitorCaptureSession> {
-  const canvas = document.createElement('canvas');
-  canvas.width = 720;
-  canvas.height = 1280;
-  const ctx = canvas.getContext('2d', { alpha: false, desynchronized: true });
-
-  if (ctx) {
-    ctx.fillStyle = '#0B1120';
-    ctx.fillRect(0, 0, canvas.width, canvas.height);
+export async function getNativeSharingState(): Promise<NativeSharingState> {
+  if (!isNativeAndroidCapacitor()) {
+    return { active: false, callPhase: 'calling_web', micMuted: false, roomCode: '' };
   }
-
-  const stream = canvas.captureStream(24);
-  const [videoTrack] = stream.getVideoTracks();
-  if (videoTrack && 'contentHint' in videoTrack) {
-    videoTrack.contentHint = 'detail';
-  }
-
-  const requestCanvasFrame = () => {
-    const trackWithRequest = videoTrack as (MediaStreamTrack & { requestFrame?: () => void }) | undefined;
-    if (trackWithRequest && typeof trackWithRequest.requestFrame === 'function') {
-      try {
-        trackWithRequest.requestFrame();
-      } catch {
-        // Ignore if track ended
-      }
-    }
-  };
-
-  let active = true;
-  let drawing = false;
-  const img = new Image();
-
-  const frameListener = await ScreenShare.addListener('screenFrame', ({ dataUrl, width, height }) => {
-    if (!active || !ctx || drawing) {
-      void ScreenShare.ackFrame().catch(() => {});
-      return;
-    }
-    drawing = true;
-
-    img.onload = () => {
-      try {
-        if (active) {
-          if (width > 0 && height > 0 && (canvas.width !== width || canvas.height !== height)) {
-            canvas.width = width;
-            canvas.height = height;
-          }
-          ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
-          requestCanvasFrame();
-        }
-      } finally {
-        drawing = false;
-        void ScreenShare.ackFrame().catch(() => {});
-      }
-    };
-
-    img.onerror = () => {
-      drawing = false;
-      void ScreenShare.ackFrame().catch(() => {});
-    };
-
-    img.src = dataUrl;
-  });
-
-  const stopListener = await ScreenShare.addListener('screenStopped', () => {
-    if (!active) return;
-    active = false;
-    onSystemStopped();
-  });
-
   try {
-    await ScreenShare.startScreenShare();
-  } catch (err) {
-    active = false;
-    await frameListener.remove().catch(() => {});
-    await stopListener.remove().catch(() => {});
-    throw err;
+    return await ScreenShare.getSharingState();
+  } catch {
+    return { active: false, callPhase: 'calling_web', micMuted: false, roomCode: '' };
   }
+}
 
-  return {
-    stream,
-    stop: async () => {
-      if (!active) return;
-      active = false;
-      await frameListener.remove().catch(() => {});
-      await stopListener.remove().catch(() => {});
-      await ScreenShare.stopScreenShare().catch(() => {});
-    },
+export async function startNativeScreenShareSession(
+  mode: NativeCallPhase,
+  callId: string,
+): Promise<void> {
+  await ScreenShare.startScreenShare({ mode, callId });
+}
+
+export async function stopNativeScreenShareSession(): Promise<void> {
+  if (!isNativeAndroidCapacitor()) return;
+  await ScreenShare.stopScreenShare().catch(() => {});
+}
+
+export async function setNativeMicMuted(muted: boolean): Promise<boolean> {
+  if (!isNativeAndroidCapacitor()) return muted;
+  try {
+    const res = await ScreenShare.setMicMuted({ muted });
+    return Boolean(res?.micMuted);
+  } catch {
+    return muted;
+  }
+}
+
+export async function subscribeNativeSharingEvents(callbacks: {
+  onStateChanged: (state: NativeSharingState) => void;
+  onStopped: () => void;
+}): Promise<() => Promise<void>> {
+  if (!isNativeAndroidCapacitor()) return async () => {};
+  const stateHandle = await ScreenShare.addListener('sharingStateChanged', callbacks.onStateChanged);
+  const stopHandle = await ScreenShare.addListener('screenStopped', callbacks.onStopped);
+  return async () => {
+    await stateHandle.remove().catch(() => {});
+    await stopHandle.remove().catch(() => {});
   };
 }

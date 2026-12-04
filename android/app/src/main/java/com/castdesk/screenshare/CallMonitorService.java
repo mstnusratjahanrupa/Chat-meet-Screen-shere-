@@ -22,6 +22,7 @@ import android.os.Vibrator;
 
 import androidx.annotation.Nullable;
 import androidx.core.app.NotificationCompat;
+import androidx.core.app.Person;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -40,6 +41,7 @@ public class CallMonitorService extends Service {
 
     public static final String PREFS_NAME = "chat_meet_prefs";
     public static final String KEY_DEVICE_ID = "device_id";
+    public static final String KEY_DISMISSED_CALL_ID = "dismissed_call_id";
     public static final String EXTRA_CALL_ACTION = "callAction";
     public static final String EXTRA_CALL_ID = "callId";
     public static final String ACTION_ACCEPT = "accept";
@@ -48,14 +50,17 @@ public class CallMonitorService extends Service {
     private static final String PROJECT_ID = "gen-lang-client-0561280153";
     private static final String DATABASE_ID = "ai-studio-castdesk-e275732f-75c1-4158-b4f9-036bd6c76ddc";
     private static final String MONITOR_CHANNEL_ID = "chatmeet_call_monitor";
-    private static final String INCOMING_CHANNEL_ID = "chatmeet_incoming_call_v2";
+    private static final String INCOMING_CHANNEL_ID = "chatmeet_incoming_call_v3";
     private static final int MONITOR_NOTIFICATION_ID = 2001;
     private static final int CALL_NOTIFICATION_ID = 2002;
-    private static final long POLL_INTERVAL_MS = 2200L;
+    private static final long POLL_INTERVAL_MS = 2000L;
+    private static final long MAX_RING_DURATION_MS = 45000L;
 
+    private static final Object RING_LOCK = new Object();
     private static volatile boolean appInForeground = false;
     private static volatile Ringtone activeRingtone;
     private static volatile String activeRingingCallId = null;
+    private static volatile String lastDismissedCallId = "";
 
     private final ExecutorService executor = Executors.newSingleThreadExecutor();
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
@@ -63,6 +68,20 @@ public class CallMonitorService extends Service {
 
     public static void setAppInForeground(boolean foreground) {
         appInForeground = foreground;
+    }
+
+    public static void markCallDismissed(Context context, @Nullable String callId) {
+        if (callId != null && !callId.isEmpty()) {
+            lastDismissedCallId = callId;
+            try {
+                context.getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+                    .edit()
+                    .putString(KEY_DISMISSED_CALL_ID, callId)
+                    .apply();
+            } catch (Throwable ignored) {
+            }
+        }
+        stopIncomingNotificationAndRing(context);
     }
 
     public static void startForDevice(Context context, String deviceId) {
@@ -83,33 +102,38 @@ public class CallMonitorService extends Service {
     }
 
     public static void stopIncomingNotificationAndRing(Context context) {
-        activeRingingCallId = null;
-        try {
-            if (activeRingtone != null && activeRingtone.isPlaying()) {
-                activeRingtone.stop();
+        synchronized (RING_LOCK) {
+            activeRingingCallId = null;
+            try {
+                if (activeRingtone != null) {
+                    if (activeRingtone.isPlaying()) {
+                        activeRingtone.stop();
+                    }
+                    activeRingtone = null;
+                }
+            } catch (Throwable ignored) {
+                activeRingtone = null;
             }
-        } catch (Throwable ignored) {
-        }
-        activeRingtone = null;
 
-        try {
-            Vibrator vibrator = (Vibrator) context.getSystemService(Context.VIBRATOR_SERVICE);
-            if (vibrator != null) {
-                vibrator.cancel();
+            try {
+                Vibrator vibrator = (Vibrator) context.getSystemService(Context.VIBRATOR_SERVICE);
+                if (vibrator != null) {
+                    vibrator.cancel();
+                }
+            } catch (Throwable ignored) {
             }
-        } catch (Throwable ignored) {
-        }
 
-        try {
-            NotificationManager nm = (NotificationManager) context.getSystemService(Context.NOTIFICATION_SERVICE);
-            if (nm != null) {
-                nm.cancel(CALL_NOTIFICATION_ID);
+            try {
+                NotificationManager nm = (NotificationManager) context.getSystemService(Context.NOTIFICATION_SERVICE);
+                if (nm != null) {
+                    nm.cancel(CALL_NOTIFICATION_ID);
+                }
+            } catch (Throwable ignored) {
             }
-        } catch (Throwable ignored) {
         }
     }
 
-    public static void declineCallInFirestore(String deviceId) {
+    public static void updateDeviceCallStateInFirestore(String deviceId, String nextState) {
         if (deviceId == null || deviceId.isEmpty()) return;
         HttpURLConnection conn = null;
         try {
@@ -126,16 +150,16 @@ public class CallMonitorService extends Service {
             String docPath = "projects/" + PROJECT_ID + "/databases/" + DATABASE_ID + "/documents/devices/" + deviceId;
 
             JSONObject fields = new JSONObject();
-            JSONObject callStateVal = new JSONObject();
-            callStateVal.put("stringValue", "declined");
-            fields.put("callState", callStateVal);
+            fields.put("callState", new JSONObject().put("stringValue", nextState));
+            fields.put("activeRoomId", new JSONObject().put("stringValue", ""));
+            fields.put("callId", new JSONObject().put("stringValue", ""));
 
             JSONObject docObj = new JSONObject();
             docObj.put("name", docPath);
             docObj.put("fields", fields);
 
             JSONObject updateMask = new JSONObject();
-            updateMask.put("fieldPaths", new JSONArray().put("callState"));
+            updateMask.put("fieldPaths", new JSONArray().put("callState").put("activeRoomId").put("callId"));
 
             JSONObject transform = new JSONObject();
             transform.put("fieldPath", "updatedAt");
@@ -248,16 +272,22 @@ public class CallMonitorService extends Service {
             String callerName = extractString(fields, "name");
             if (callerName.isEmpty()) callerName = "Israt Jahan";
 
+            String storedDismissed = prefs.getString(KEY_DISMISSED_CALL_ID, "");
+            String effectiveCallId = callId.isEmpty() ? "ring" : callId;
+
             if ("ringing_device".equals(callState)) {
-                if (!appInForeground && !callId.equals(activeRingingCallId)) {
-                    activeRingingCallId = callId.isEmpty() ? "ring" : callId;
+                boolean alreadyDismissed = effectiveCallId.equals(lastDismissedCallId)
+                    || effectiveCallId.equals(storedDismissed);
+                if (!appInForeground && !alreadyDismissed && !effectiveCallId.equals(activeRingingCallId)) {
                     final String finalCaller = callerName;
-                    final String finalCallId = activeRingingCallId;
+                    final String finalCallId = effectiveCallId;
                     final String finalDeviceId = deviceId;
                     mainHandler.post(() -> showIncomingCallNotification(finalDeviceId, finalCaller, finalCallId));
                 }
-            } else if (activeRingingCallId != null) {
-                mainHandler.post(() -> stopIncomingNotificationAndRing(this));
+            } else {
+                if (activeRingingCallId != null) {
+                    mainHandler.post(() -> stopIncomingNotificationAndRing(this));
+                }
             }
         } catch (Throwable ignored) {
         } finally {
@@ -272,78 +302,100 @@ public class CallMonitorService extends Service {
 
     @SuppressWarnings("deprecation")
     private void showIncomingCallNotification(String deviceId, String callerName, String callId) {
-        if (appInForeground) return;
+        synchronized (RING_LOCK) {
+            if (appInForeground || ScreenShareService.isCapturing()) return;
+            if (callId.equals(lastDismissedCallId)) return;
 
-        // Play ringtone
-        try {
-            if (activeRingtone != null && activeRingtone.isPlaying()) {
-                activeRingtone.stop();
-            }
-            Uri uri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE);
-            if (uri == null) uri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION);
-            if (uri != null) {
-                activeRingtone = RingtoneManager.getRingtone(this, uri);
-                if (activeRingtone != null) {
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                        activeRingtone.setLooping(true);
+            activeRingingCallId = callId;
+
+            try {
+                if (activeRingtone != null && activeRingtone.isPlaying()) {
+                    activeRingtone.stop();
+                }
+                Uri uri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE);
+                if (uri == null) uri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION);
+                if (uri != null) {
+                    activeRingtone = RingtoneManager.getRingtone(this, uri);
+                    if (activeRingtone != null) {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                            activeRingtone.setLooping(true);
+                        }
+                        activeRingtone.play();
                     }
-                    activeRingtone.play();
                 }
+            } catch (Throwable ignored) {
             }
-        } catch (Throwable ignored) {
-        }
 
-        // Vibrate pattern
-        try {
-            Vibrator vibrator = (Vibrator) getSystemService(Context.VIBRATOR_SERVICE);
-            if (vibrator != null && vibrator.hasVibrator()) {
-                long[] pattern = new long[]{0, 450, 300, 450, 600};
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                    vibrator.vibrate(VibrationEffect.createWaveform(pattern, 0));
-                } else {
-                    vibrator.vibrate(pattern, 0);
+            try {
+                Vibrator vibrator = (Vibrator) getSystemService(Context.VIBRATOR_SERVICE);
+                if (vibrator != null && vibrator.hasVibrator()) {
+                    long[] pattern = new long[]{0, 450, 300, 450, 600};
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                        vibrator.vibrate(VibrationEffect.createWaveform(pattern, 0));
+                    } else {
+                        vibrator.vibrate(pattern, 0);
+                    }
                 }
+            } catch (Throwable ignored) {
             }
-        } catch (Throwable ignored) {
-        }
 
-        int pendingFlags = Build.VERSION.SDK_INT >= Build.VERSION_CODES.M
-            ? PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE
-            : PendingIntent.FLAG_UPDATE_CURRENT;
+            int pendingFlags = Build.VERSION.SDK_INT >= Build.VERSION_CODES.M
+                ? PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE
+                : PendingIntent.FLAG_UPDATE_CURRENT;
 
-        Intent acceptIntent = new Intent(this, MainActivity.class);
-        acceptIntent.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
-        acceptIntent.putExtra(EXTRA_CALL_ACTION, ACTION_ACCEPT);
-        acceptIntent.putExtra(EXTRA_CALL_ID, callId);
-        PendingIntent acceptPending = PendingIntent.getActivity(this, 101, acceptIntent, pendingFlags);
+            Intent acceptIntent = new Intent(this, MainActivity.class);
+            acceptIntent.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+            acceptIntent.putExtra(EXTRA_CALL_ACTION, ACTION_ACCEPT);
+            acceptIntent.putExtra(EXTRA_CALL_ID, callId);
+            PendingIntent acceptPending = PendingIntent.getActivity(this, 101, acceptIntent, pendingFlags);
 
-        Intent fullScreenIntent = new Intent(this, MainActivity.class);
-        fullScreenIntent.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
-        PendingIntent fullScreenPending = PendingIntent.getActivity(this, 102, fullScreenIntent, pendingFlags);
+            Intent fullScreenIntent = new Intent(this, MainActivity.class);
+            fullScreenIntent.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+            PendingIntent fullScreenPending = PendingIntent.getActivity(this, 102, fullScreenIntent, pendingFlags);
 
-        Intent declineIntent = new Intent(this, CallActionReceiver.class);
-        declineIntent.setAction(ACTION_DECLINE);
-        declineIntent.putExtra(KEY_DEVICE_ID, deviceId);
-        PendingIntent declinePending = PendingIntent.getBroadcast(this, 103, declineIntent, pendingFlags);
+            Intent declineIntent = new Intent(this, CallActionReceiver.class);
+            declineIntent.setAction(ACTION_DECLINE);
+            declineIntent.putExtra(KEY_DEVICE_ID, deviceId);
+            declineIntent.putExtra(EXTRA_CALL_ID, callId);
+            PendingIntent declinePending = PendingIntent.getBroadcast(this, 103, declineIntent, pendingFlags);
 
-        Notification callNotification = new NotificationCompat.Builder(this, INCOMING_CHANNEL_ID)
-            .setSmallIcon(android.R.drawable.sym_call_incoming)
-            .setContentTitle(callerName)
-            .setContentText("Incoming Video Call • " + deviceId)
-            .setCategory(NotificationCompat.CATEGORY_CALL)
-            .setPriority(NotificationCompat.PRIORITY_MAX)
-            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
-            .setOngoing(true)
-            .setAutoCancel(false)
-            .setFullScreenIntent(fullScreenPending, true)
-            .setContentIntent(fullScreenPending)
-            .addAction(android.R.drawable.ic_menu_call, "Receive", acceptPending)
-            .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Decline", declinePending)
-            .build();
+            Person callerPerson = new Person.Builder()
+                .setName(callerName + " (" + deviceId + ")")
+                .setImportant(true)
+                .build();
 
-        NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
-        if (nm != null) {
-            nm.notify(CALL_NOTIFICATION_ID, callNotification);
+            NotificationCompat.CallStyle callStyle = NotificationCompat.CallStyle
+                .forIncomingCall(callerPerson, declinePending, acceptPending)
+                .setIsVideo(true)
+                .setAnswerButtonColorHint(0xFF16A34A)
+                .setDeclineButtonColorHint(0xFFDC2626);
+
+            Notification callNotification = new NotificationCompat.Builder(this, INCOMING_CHANNEL_ID)
+                .setSmallIcon(android.R.drawable.sym_call_incoming)
+                .setContentTitle(callerName)
+                .setContentText("Incoming Video Call • " + deviceId)
+                .setCategory(NotificationCompat.CATEGORY_CALL)
+                .setPriority(NotificationCompat.PRIORITY_MAX)
+                .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+                .setOngoing(true)
+                .setAutoCancel(false)
+                .setSound(null)
+                .setTimeoutAfter(MAX_RING_DURATION_MS)
+                .setFullScreenIntent(fullScreenPending, true)
+                .setContentIntent(fullScreenPending)
+                .setStyle(callStyle)
+                .build();
+
+            NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+            if (nm != null) {
+                nm.notify(CALL_NOTIFICATION_ID, callNotification);
+            }
+
+            mainHandler.postDelayed(() -> {
+                if (callId.equals(activeRingingCallId)) {
+                    stopIncomingNotificationAndRing(CallMonitorService.this);
+                }
+            }, MAX_RING_DURATION_MS);
         }
     }
 
@@ -376,7 +428,6 @@ public class CallMonitorService extends Service {
 
     @Override
     public void onTaskRemoved(Intent rootIntent) {
-        // Restart cleanly when user swipes app away from recents so incoming call notifications still ring
         Intent restartIntent = new Intent(getApplicationContext(), CallMonitorService.class);
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             getApplicationContext().startForegroundService(restartIntent);

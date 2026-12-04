@@ -5,14 +5,11 @@ import android.app.Activity;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
-import android.media.AudioDeviceInfo;
-import android.media.AudioManager;
 import android.media.Ringtone;
 import android.media.RingtoneManager;
 import android.media.projection.MediaProjectionManager;
 import android.net.Uri;
 import android.os.Build;
-import android.os.SystemClock;
 
 import androidx.activity.result.ActivityResult;
 
@@ -27,7 +24,7 @@ import com.getcapacitor.annotation.Permission;
 import com.getcapacitor.annotation.PermissionCallback;
 
 import java.security.SecureRandom;
-import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.Executors;
 
 @CapacitorPlugin(
     name = "ScreenShare",
@@ -44,44 +41,39 @@ import java.util.concurrent.atomic.AtomicBoolean;
 )
 public class ScreenSharePlugin extends Plugin {
 
-    private static final long FRAME_ACK_TIMEOUT_MS = 180L;
     private static final String DEVICE_ALPHABET = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
 
     private Ringtone activeRingtone;
-    private final AtomicBoolean frameInFlight = new AtomicBoolean(false);
-    private volatile long lastFrameSentMs = 0L;
     private String pendingCallAction = null;
     private String pendingCallId = null;
+    private String pendingStartMode = "calling_web";
+    private String pendingStartCallId = "";
 
     @Override
     public void load() {
         CallMonitorService.setAppInForeground(true);
         captureIntentAction(getActivity() != null ? getActivity().getIntent() : null, false);
 
-        ScreenShareService.setFrameListener(new ScreenShareService.FrameListener() {
+        ScreenShareService.setServiceListener(new ScreenShareService.ServiceListener() {
             @Override
-            public void onFrame(String dataUrl, int width, int height) {
-                long now = SystemClock.uptimeMillis();
-                if (frameInFlight.get() && (now - lastFrameSentMs) < FRAME_ACK_TIMEOUT_MS) {
-                    return;
-                }
-                frameInFlight.set(true);
-                lastFrameSentMs = now;
-
-                JSObject payload = new JSObject();
-                payload.put("dataUrl", dataUrl);
-                payload.put("width", width);
-                payload.put("height", height);
-                notifyListeners("screenFrame", payload);
+            public void onStateChanged(boolean capturing, String callPhase, boolean micMuted, String roomCode) {
+                emitSharingState(capturing, callPhase, micMuted, roomCode);
             }
 
             @Override
             public void onStopped() {
-                frameInFlight.set(false);
-                setSpeakerphoneAudio(false);
                 notifyListeners("screenStopped", new JSObject());
             }
         });
+    }
+
+    private void emitSharingState(boolean capturing, String callPhase, boolean micMuted, String roomCode) {
+        JSObject payload = new JSObject();
+        payload.put("active", capturing);
+        payload.put("callPhase", callPhase != null ? callPhase : "calling_web");
+        payload.put("micMuted", micMuted);
+        payload.put("roomCode", roomCode != null ? roomCode : "");
+        notifyListeners("sharingStateChanged", payload);
     }
 
     private void captureIntentAction(Intent intent, boolean notify) {
@@ -91,7 +83,7 @@ public class ScreenSharePlugin extends Plugin {
             String callId = intent.getStringExtra(CallMonitorService.EXTRA_CALL_ID);
             intent.removeExtra(CallMonitorService.EXTRA_CALL_ACTION);
             intent.removeExtra(CallMonitorService.EXTRA_CALL_ID);
-            CallMonitorService.stopIncomingNotificationAndRing(getContext());
+            CallMonitorService.markCallDismissed(getContext(), callId);
 
             if (notify) {
                 JSObject payload = new JSObject();
@@ -116,16 +108,23 @@ public class ScreenSharePlugin extends Plugin {
         super.handleOnResume();
         CallMonitorService.setAppInForeground(true);
         CallMonitorService.stopIncomingNotificationAndRing(getContext());
+        emitSharingState(
+            ScreenShareService.isCapturing(),
+            ScreenShareService.getActiveCallPhase(),
+            ScreenShareService.isMicMutedState(),
+            ScreenShareService.getActiveRoomCode()
+        );
     }
 
     @Override
     protected void handleOnPause() {
-        CallMonitorService.setAppInForeground(false);
+        if (!ScreenShareService.isCapturing()) {
+            CallMonitorService.setAppInForeground(false);
+        }
         super.handleOnPause();
     }
 
-    @PluginMethod
-    public void getOrCreateDeviceId(PluginCall call) {
+    private String ensureLocalDeviceId() {
         SharedPreferences prefs = getContext().getSharedPreferences(CallMonitorService.PREFS_NAME, Context.MODE_PRIVATE);
         String deviceId = prefs.getString(CallMonitorService.KEY_DEVICE_ID, null);
         if (deviceId == null || deviceId.isEmpty()) {
@@ -137,6 +136,12 @@ public class ScreenSharePlugin extends Plugin {
             deviceId = sb.toString();
             prefs.edit().putString(CallMonitorService.KEY_DEVICE_ID, deviceId).apply();
         }
+        return deviceId;
+    }
+
+    @PluginMethod
+    public void getOrCreateDeviceId(PluginCall call) {
+        String deviceId = ensureLocalDeviceId();
         CallMonitorService.startForDevice(getContext(), deviceId);
         JSObject ret = new JSObject();
         ret.put("deviceId", deviceId);
@@ -156,9 +161,27 @@ public class ScreenSharePlugin extends Plugin {
     }
 
     @PluginMethod
-    public void ackFrame(PluginCall call) {
-        frameInFlight.set(false);
-        call.resolve();
+    public void getSharingState(PluginCall call) {
+        JSObject ret = new JSObject();
+        ret.put("active", ScreenShareService.isCapturing());
+        ret.put("callPhase", ScreenShareService.getActiveCallPhase());
+        ret.put("micMuted", ScreenShareService.isMicMutedState());
+        ret.put("roomCode", ScreenShareService.getActiveRoomCode());
+        call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void setMicMuted(PluginCall call) {
+        boolean muted = Boolean.TRUE.equals(call.getBoolean("muted", false));
+        if (ScreenShareService.isCapturing()) {
+            Intent intent = new Intent(getContext(), ScreenShareService.class);
+            intent.setAction(ScreenShareService.ACTION_SET_MIC_MUTED);
+            intent.putExtra(ScreenShareService.EXTRA_MIC_MUTED, muted);
+            getContext().startService(intent);
+        }
+        JSObject ret = new JSObject();
+        ret.put("micMuted", muted);
+        call.resolve(ret);
     }
 
     @PluginMethod
@@ -199,7 +222,19 @@ public class ScreenSharePlugin extends Plugin {
     public void startScreenShare(PluginCall call) {
         stopRingtoneInternal();
         CallMonitorService.stopIncomingNotificationAndRing(getContext());
-        frameInFlight.set(false);
+
+        if (ScreenShareService.isCapturing()) {
+            JSObject ret = new JSObject();
+            ret.put("started", true);
+            call.resolve(ret);
+            return;
+        }
+
+        String requestedMode = call.getString("mode", "calling_web");
+        pendingStartMode = "live".equals(requestedMode) ? "live" : "calling_web";
+        String requestedCallId = call.getString("callId", "");
+        pendingStartCallId = requestedCallId != null ? requestedCallId : "";
+
         MediaProjectionManager projectionManager =
             (MediaProjectionManager) getContext().getSystemService(Context.MEDIA_PROJECTION_SERVICE);
         if (projectionManager == null) {
@@ -215,17 +250,20 @@ public class ScreenSharePlugin extends Plugin {
         if (call == null) return;
 
         if (result.getResultCode() == Activity.RESULT_OK && result.getData() != null) {
+            String deviceId = ensureLocalDeviceId();
             Intent serviceIntent = new Intent(getContext(), ScreenShareService.class);
+            serviceIntent.setAction(ScreenShareService.ACTION_START_CAPTURE);
             serviceIntent.putExtra(ScreenShareService.EXTRA_RESULT_CODE, result.getResultCode());
             serviceIntent.putExtra(ScreenShareService.EXTRA_DATA, result.getData());
+            serviceIntent.putExtra(ScreenShareService.EXTRA_DEVICE_ID, deviceId);
+            serviceIntent.putExtra(ScreenShareService.EXTRA_CALL_MODE, pendingStartMode);
+            serviceIntent.putExtra(ScreenShareService.EXTRA_CALL_ID, pendingStartCallId);
 
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 getContext().startForegroundService(serviceIntent);
             } else {
                 getContext().startService(serviceIntent);
             }
-
-            setSpeakerphoneAudio(true);
 
             JSObject ret = new JSObject();
             ret.put("started", true);
@@ -238,10 +276,11 @@ public class ScreenSharePlugin extends Plugin {
     @PluginMethod
     public void stopScreenShare(PluginCall call) {
         stopRingtoneInternal();
-        frameInFlight.set(false);
-        setSpeakerphoneAudio(false);
-        Intent serviceIntent = new Intent(getContext(), ScreenShareService.class);
-        getContext().stopService(serviceIntent);
+        ScreenShareService.stopExplicitly(getContext());
+        String deviceId = ensureLocalDeviceId();
+        Executors.newSingleThreadExecutor().execute(() ->
+            CallMonitorService.updateDeviceCallStateInFirestore(deviceId, "idle")
+        );
         JSObject ret = new JSObject();
         ret.put("stopped", true);
         call.resolve(ret);
@@ -271,38 +310,14 @@ public class ScreenSharePlugin extends Plugin {
 
     @PluginMethod
     public void stopRingtone(PluginCall call) {
+        String callId = call.getString("callId", null);
         stopRingtoneInternal();
-        CallMonitorService.stopIncomingNotificationAndRing(getContext());
-        call.resolve();
-    }
-
-    @SuppressWarnings("deprecation")
-    private void setSpeakerphoneAudio(boolean enabled) {
-        try {
-            AudioManager audioManager = (AudioManager) getContext().getSystemService(Context.AUDIO_SERVICE);
-            if (audioManager == null) return;
-
-            if (enabled) {
-                audioManager.setMode(AudioManager.MODE_IN_COMMUNICATION);
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                    for (AudioDeviceInfo device : audioManager.getAvailableCommunicationDevices()) {
-                        if (device.getType() == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER) {
-                            audioManager.setCommunicationDevice(device);
-                            return;
-                        }
-                    }
-                }
-                audioManager.setSpeakerphoneOn(true);
-            } else {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                    audioManager.clearCommunicationDevice();
-                } else {
-                    audioManager.setSpeakerphoneOn(false);
-                }
-                audioManager.setMode(AudioManager.MODE_NORMAL);
-            }
-        } catch (Exception ignored) {
+        if (callId != null && !callId.isEmpty()) {
+            CallMonitorService.markCallDismissed(getContext(), callId);
+        } else {
+            CallMonitorService.stopIncomingNotificationAndRing(getContext());
         }
+        call.resolve();
     }
 
     private void stopRingtoneInternal() {
@@ -317,11 +332,11 @@ public class ScreenSharePlugin extends Plugin {
 
     @Override
     protected void handleOnDestroy() {
+        // Screen sharing runs inside ScreenShareService independently of MainActivity;
+        // closing the app must NOT stop an active screen share.
         CallMonitorService.setAppInForeground(false);
-        frameInFlight.set(false);
         stopRingtoneInternal();
-        setSpeakerphoneAudio(false);
-        ScreenShareService.setFrameListener(null);
+        ScreenShareService.setServiceListener(null);
         super.handleOnDestroy();
     }
 }
