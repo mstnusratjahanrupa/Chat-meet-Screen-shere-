@@ -1,6 +1,8 @@
 import { Capacitor, registerPlugin, type PluginListenerHandle } from '@capacitor/core';
 
 interface ScreenSharePlugin {
+  ensureAudioPermission(): Promise<{ granted: boolean }>;
+  ackFrame(): Promise<void>;
   startScreenShare(): Promise<{ started: boolean }>;
   stopScreenShare(): Promise<{ stopped: boolean }>;
   playRingtone(): Promise<void>;
@@ -19,6 +21,16 @@ const ScreenShare = registerPlugin<ScreenSharePlugin>('ScreenShare');
 
 export function isNativeAndroidCapacitor(): boolean {
   return Capacitor.isNativePlatform() && Capacitor.getPlatform() === 'android';
+}
+
+export async function ensureNativeAudioPermission(): Promise<boolean> {
+  if (!isNativeAndroidCapacitor()) return true;
+  try {
+    const res = await ScreenShare.ensureAudioPermission();
+    return Boolean(res?.granted);
+  } catch {
+    return false;
+  }
 }
 
 export async function startNativeRingtone(): Promise<void> {
@@ -42,36 +54,60 @@ export async function startCapacitorScreenCapture(
   const canvas = document.createElement('canvas');
   canvas.width = 720;
   canvas.height = 1280;
-  const ctx = canvas.getContext('2d');
+  const ctx = canvas.getContext('2d', { alpha: false, desynchronized: true });
 
   if (ctx) {
     ctx.fillStyle = '#0B1120';
     ctx.fillRect(0, 0, canvas.width, canvas.height);
   }
 
+  const stream = canvas.captureStream(24);
+  const [videoTrack] = stream.getVideoTracks();
+  if (videoTrack && 'contentHint' in videoTrack) {
+    videoTrack.contentHint = 'detail';
+  }
+
+  const requestCanvasFrame = () => {
+    const trackWithRequest = videoTrack as (MediaStreamTrack & { requestFrame?: () => void }) | undefined;
+    if (trackWithRequest && typeof trackWithRequest.requestFrame === 'function') {
+      try {
+        trackWithRequest.requestFrame();
+      } catch {
+        // Ignore if track ended
+      }
+    }
+  };
+
   let active = true;
   let drawing = false;
   const img = new Image();
 
   const frameListener = await ScreenShare.addListener('screenFrame', ({ dataUrl, width, height }) => {
-    if (!active || !ctx || drawing) return;
+    if (!active || !ctx || drawing) {
+      void ScreenShare.ackFrame().catch(() => {});
+      return;
+    }
     drawing = true;
 
     img.onload = () => {
-      if (!active) {
+      try {
+        if (active) {
+          if (width > 0 && height > 0 && (canvas.width !== width || canvas.height !== height)) {
+            canvas.width = width;
+            canvas.height = height;
+          }
+          ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+          requestCanvasFrame();
+        }
+      } finally {
         drawing = false;
-        return;
+        void ScreenShare.ackFrame().catch(() => {});
       }
-      if (width > 0 && height > 0 && (canvas.width !== width || canvas.height !== height)) {
-        canvas.width = width;
-        canvas.height = height;
-      }
-      ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
-      drawing = false;
     };
 
     img.onerror = () => {
       drawing = false;
+      void ScreenShare.ackFrame().catch(() => {});
     };
 
     img.src = dataUrl;
@@ -86,12 +122,11 @@ export async function startCapacitorScreenCapture(
   try {
     await ScreenShare.startScreenShare();
   } catch (err) {
-    await frameListener.remove();
-    await stopListener.remove();
+    active = false;
+    await frameListener.remove().catch(() => {});
+    await stopListener.remove().catch(() => {});
     throw err;
   }
-
-  const stream = canvas.captureStream(20);
 
   return {
     stream,

@@ -11708,6 +11708,62 @@ var Maximize2 = createLucideIcon("maximize-2", [
 * This source code is licensed under the ISC license.
 * See the LICENSE file in the root directory of this source tree.
 */
+var MicOff = createLucideIcon("mic-off", [
+	["path", {
+		d: "M12 19v3",
+		key: "npa21l"
+	}],
+	["path", {
+		d: "M15 9.34V5a3 3 0 0 0-5.68-1.33",
+		key: "1gzdoj"
+	}],
+	["path", {
+		d: "M16.95 16.95A7 7 0 0 1 5 12v-2",
+		key: "cqa7eg"
+	}],
+	["path", {
+		d: "M18.89 13.23A7 7 0 0 0 19 12v-2",
+		key: "16hl24"
+	}],
+	["path", {
+		d: "m2 2 20 20",
+		key: "1ooewy"
+	}],
+	["path", {
+		d: "M9 9v3a3 3 0 0 0 5.12 2.12",
+		key: "r2i35w"
+	}]
+]);
+/**
+* @license lucide-react v0.546.0 - ISC
+*
+* This source code is licensed under the ISC license.
+* See the LICENSE file in the root directory of this source tree.
+*/
+var Mic = createLucideIcon("mic", [
+	["path", {
+		d: "M12 19v3",
+		key: "npa21l"
+	}],
+	["path", {
+		d: "M19 10v2a7 7 0 0 1-14 0v-2",
+		key: "1vc78b"
+	}],
+	["rect", {
+		x: "9",
+		y: "2",
+		width: "6",
+		height: "13",
+		rx: "3",
+		key: "s6n7sd"
+	}]
+]);
+/**
+* @license lucide-react v0.546.0 - ISC
+*
+* This source code is licensed under the ISC license.
+* See the LICENSE file in the root directory of this source tree.
+*/
 var Monitor = createLucideIcon("monitor", [
 	["rect", {
 		width: "20",
@@ -12295,6 +12351,15 @@ var ScreenShare = registerPlugin("ScreenShare");
 function isNativeAndroidCapacitor() {
 	return Capacitor.isNativePlatform() && Capacitor.getPlatform() === "android";
 }
+async function ensureNativeAudioPermission() {
+	if (!isNativeAndroidCapacitor()) return true;
+	try {
+		const res = await ScreenShare.ensureAudioPermission();
+		return Boolean(res?.granted);
+	} catch {
+		return false;
+	}
+}
 async function startNativeRingtone() {
 	if (!isNativeAndroidCapacitor()) return;
 	await ScreenShare.playRingtone().catch(() => {});
@@ -12307,31 +12372,50 @@ async function startCapacitorScreenCapture(onSystemStopped) {
 	const canvas = document.createElement("canvas");
 	canvas.width = 720;
 	canvas.height = 1280;
-	const ctx = canvas.getContext("2d");
+	const ctx = canvas.getContext("2d", {
+		alpha: false,
+		desynchronized: true
+	});
 	if (ctx) {
 		ctx.fillStyle = "#0B1120";
 		ctx.fillRect(0, 0, canvas.width, canvas.height);
 	}
+	const stream = canvas.captureStream(24);
+	const [videoTrack] = stream.getVideoTracks();
+	if (videoTrack && "contentHint" in videoTrack) videoTrack.contentHint = "detail";
+	const requestCanvasFrame = () => {
+		const trackWithRequest = videoTrack;
+		if (trackWithRequest && typeof trackWithRequest.requestFrame === "function") try {
+			trackWithRequest.requestFrame();
+		} catch {}
+	};
 	let active = true;
 	let drawing = false;
 	const img = new Image();
 	const frameListener = await ScreenShare.addListener("screenFrame", ({ dataUrl, width, height }) => {
-		if (!active || !ctx || drawing) return;
+		if (!active || !ctx || drawing) {
+			ScreenShare.ackFrame().catch(() => {});
+			return;
+		}
 		drawing = true;
 		img.onload = () => {
-			if (!active) {
+			try {
+				if (active) {
+					if (width > 0 && height > 0 && (canvas.width !== width || canvas.height !== height)) {
+						canvas.width = width;
+						canvas.height = height;
+					}
+					ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+					requestCanvasFrame();
+				}
+			} finally {
 				drawing = false;
-				return;
+				ScreenShare.ackFrame().catch(() => {});
 			}
-			if (width > 0 && height > 0 && (canvas.width !== width || canvas.height !== height)) {
-				canvas.width = width;
-				canvas.height = height;
-			}
-			ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
-			drawing = false;
 		};
 		img.onerror = () => {
 			drawing = false;
+			ScreenShare.ackFrame().catch(() => {});
 		};
 		img.src = dataUrl;
 	});
@@ -12343,12 +12427,13 @@ async function startCapacitorScreenCapture(onSystemStopped) {
 	try {
 		await ScreenShare.startScreenShare();
 	} catch (err) {
-		await frameListener.remove();
-		await stopListener.remove();
+		active = false;
+		await frameListener.remove().catch(() => {});
+		await stopListener.remove().catch(() => {});
 		throw err;
 	}
 	return {
-		stream: canvas.captureStream(20),
+		stream,
 		stop: async () => {
 			if (!active) return;
 			active = false;
@@ -49201,7 +49286,8 @@ function generateRoomCode() {
 function generatePeerId() {
 	return crypto.randomUUID().replace(/-/g, "").slice(0, 24);
 }
-async function startFirestoreBroadcast(stream, onError) {
+async function startFirestoreBroadcast(stream, callbacks) {
+	const opts = typeof callbacks === "function" ? { onError: callbacks } : callbacks ?? {};
 	const roomCode = generateRoomCode();
 	const broadcasterId = generatePeerId();
 	const roomPath = `screen_rooms/${roomCode}`;
@@ -49229,9 +49315,11 @@ async function startFirestoreBroadcast(stream, onError) {
 		handleFirestoreError(error, OperationType.WRITE, "active_broadcast/latest");
 	}
 	const peers = /* @__PURE__ */ new Map();
+	const audioSenders = /* @__PURE__ */ new Map();
 	const viewerUnsubs = /* @__PURE__ */ new Map();
 	const handledAnswers = /* @__PURE__ */ new Set();
 	const offeredViewers = /* @__PURE__ */ new Set();
+	let currentAudioTrack = stream.getAudioTracks()[0] ?? null;
 	let stopped = false;
 	const viewersColPath = `screen_rooms/${roomCode}/viewers`;
 	const unsubViewers = onSnapshot(query(collection(db, "screen_rooms", roomCode, "viewers"), where("roomId", "==", roomCode)), (snapshot) => {
@@ -49254,10 +49342,11 @@ async function startFirestoreBroadcast(stream, onError) {
 			} else if (data.status === "closed") cleanupViewer(viewerId);
 		}
 	}, (error) => {
-		onError?.(error);
+		opts.onError?.(error);
 		handleFirestoreError(error, OperationType.LIST, viewersColPath);
 	});
 	function cleanupViewer(viewerId) {
+		audioSenders.delete(viewerId);
 		const pc = peers.get(viewerId);
 		if (pc) {
 			pc.close();
@@ -49268,12 +49357,42 @@ async function startFirestoreBroadcast(stream, onError) {
 			for (const unsub of unsubs) unsub();
 			viewerUnsubs.delete(viewerId);
 		}
+		opts.onRemoteAudioRemoved?.(viewerId);
 	}
 	async function setupPeerForViewer(viewerId) {
 		if (stopped) return;
 		const pc = new RTCPeerConnection(ICE_SERVERS);
 		peers.set(viewerId, pc);
-		for (const track of stream.getTracks()) pc.addTrack(track, stream);
+		for (const videoTrack of stream.getVideoTracks()) {
+			const videoSender = pc.addTrack(videoTrack, stream);
+			try {
+				const params = videoSender.getParameters();
+				if (!params.encodings || params.encodings.length === 0) params.encodings = [{}];
+				params.encodings[0].maxBitrate = 25e5;
+				params.encodings[0].maxFramerate = 24;
+				params.degradationPreference = "maintain-resolution";
+				videoSender.setParameters(params).catch(() => {});
+			} catch {}
+		}
+		let sender;
+		if (currentAudioTrack) sender = pc.addTrack(currentAudioTrack, stream);
+		else sender = pc.addTransceiver("audio", { direction: "sendrecv" }).sender;
+		audioSenders.set(viewerId, sender);
+		const remoteAudioStream = new MediaStream();
+		pc.ontrack = (event) => {
+			if (stopped) return;
+			const receiver = event.receiver;
+			if (receiver && "playoutDelayHint" in receiver) try {
+				receiver.playoutDelayHint = .04;
+			} catch {}
+			if (event.track.kind === "audio") {
+				if (!remoteAudioStream.getTracks().some((t) => t.id === event.track.id)) remoteAudioStream.addTrack(event.track);
+				opts.onRemoteAudioStream?.(viewerId, remoteAudioStream);
+			}
+		};
+		pc.onconnectionstatechange = () => {
+			if (pc.connectionState === "failed" || pc.connectionState === "closed") cleanupViewer(viewerId);
+		};
 		const offerCandidatesRef = collection(db, "screen_rooms", roomCode, "viewers", viewerId, "offerCandidates");
 		const offerCandPath = `screen_rooms/${roomCode}/viewers/${viewerId}/offerCandidates`;
 		pc.onicecandidate = (event) => {
@@ -49312,11 +49431,15 @@ async function startFirestoreBroadcast(stream, onError) {
 				updatedAt: serverTimestamp()
 			}).catch((err) => handleFirestoreError(err, OperationType.UPDATE, viewerDocPath));
 		} catch (err) {
-			onError?.(err);
+			opts.onError?.(err);
 		}
 	}
 	return {
 		roomCode,
+		replaceAudioTrack: async (track) => {
+			currentAudioTrack = track;
+			await Promise.all([...audioSenders.values()].map((sender) => sender.replaceTrack(track).catch(() => {})));
+		},
 		stop: async () => {
 			if (stopped) return;
 			stopped = true;
@@ -49355,21 +49478,30 @@ async function connectFirestoreViewer(roomCode, callbacks) {
 	}
 	if (!roomSnap.exists() || roomSnap.data()?.status !== "live") {
 		callbacks.onNotFound();
-		return { disconnect: async () => {} };
+		return {
+			setLocalAudioTrack: async () => {},
+			disconnect: async () => {}
+		};
 	}
 	const viewerId = generatePeerId();
 	const viewerDocPath = `screen_rooms/${normalizedCode}/viewers/${viewerId}`;
 	const viewerRef = doc(db, "screen_rooms", normalizedCode, "viewers", viewerId);
 	const pc = new RTCPeerConnection(ICE_SERVERS);
 	const inboundStream = new MediaStream();
+	let audioTransceiver = null;
+	let pendingLocalAudioTrack = callbacks.getLocalAudioTrack?.() ?? null;
 	let disconnected = false;
 	let handledOffer = false;
 	pc.ontrack = (event) => {
-		if (event.streams && event.streams[0]) callbacks.onStream(event.streams[0]);
-		else {
-			inboundStream.addTrack(event.track);
-			callbacks.onStream(inboundStream);
-		}
+		const receiver = event.receiver;
+		if (receiver && "playoutDelayHint" in receiver) try {
+			receiver.playoutDelayHint = .04;
+		} catch {}
+		if (!inboundStream.getTracks().some((t) => t.id === event.track.id)) inboundStream.addTrack(event.track);
+		callbacks.onStream(inboundStream);
+	};
+	pc.onconnectionstatechange = () => {
+		if (!disconnected && pc.connectionState === "failed") callbacks.onEnded();
 	};
 	const answerCandidatesRef = collection(db, "screen_rooms", normalizedCode, "viewers", viewerId, "answerCandidates");
 	const answerCandPath = `screen_rooms/${normalizedCode}/viewers/${viewerId}/answerCandidates`;
@@ -49426,6 +49558,12 @@ async function connectFirestoreViewer(roomCode, callbacks) {
 					type: "offer",
 					sdp: data.offerSdp
 				}));
+				audioTransceiver = pc.getTransceivers().find((t) => t.receiver.track?.kind === "audio" || t.sender.track?.kind === "audio") ?? null;
+				if (audioTransceiver) {
+					if (audioTransceiver.direction === "recvonly" || audioTransceiver.direction === "inactive") audioTransceiver.direction = "sendrecv";
+					const trackToSend = callbacks.getLocalAudioTrack?.() ?? pendingLocalAudioTrack;
+					if (trackToSend) await audioTransceiver.sender.replaceTrack(trackToSend).catch(() => {});
+				}
 				const answer = await pc.createAnswer();
 				await pc.setLocalDescription(answer);
 				await updateDoc(viewerRef, {
@@ -49441,21 +49579,29 @@ async function connectFirestoreViewer(roomCode, callbacks) {
 		callbacks.onError(err);
 		handleFirestoreError(err, OperationType.GET, viewerDocPath);
 	});
-	return { disconnect: async () => {
-		if (disconnected) return;
-		disconnected = true;
-		unsubRoom();
-		unsubOfferCands();
-		unsubViewer();
-		pc.close();
-		try {
-			const latestRoom = await getDoc(roomRef);
-			if (latestRoom.exists() && latestRoom.data()?.status === "live") await updateDoc(viewerRef, {
-				status: "closed",
-				updatedAt: serverTimestamp()
-			});
-		} catch {}
-	} };
+	return {
+		setLocalAudioTrack: async (track) => {
+			pendingLocalAudioTrack = track;
+			if (disconnected || !audioTransceiver) return;
+			if (audioTransceiver.direction === "recvonly" || audioTransceiver.direction === "inactive") audioTransceiver.direction = "sendrecv";
+			await audioTransceiver.sender.replaceTrack(track).catch(() => {});
+		},
+		disconnect: async () => {
+			if (disconnected) return;
+			disconnected = true;
+			unsubRoom();
+			unsubOfferCands();
+			unsubViewer();
+			pc.close();
+			try {
+				const latestRoom = await getDoc(roomRef);
+				if (latestRoom.exists() && latestRoom.data()?.status === "live") await updateDoc(viewerRef, {
+					status: "closed",
+					updatedAt: serverTimestamp()
+				});
+			} catch {}
+		}
+	};
 }
 function subscribeLatestBroadcast(onUpdate, onError) {
 	return onSnapshot(doc(db, "active_broadcast", "latest"), (snap) => {
@@ -49517,6 +49663,170 @@ function subscribeCallSignal(onUpdate, onError) {
 		handleFirestoreError(err, OperationType.GET, "call_signals/latest");
 	});
 }
+// src/lib/voiceChanger.ts
+var CYCLE_SECONDS = .085;
+var BASE_DELAY_SECONDS = .005;
+/**
+* Dual-delay-line overlap-add pitch shifter (Jungle algorithm) + vocal formant EQ.
+* Runs entirely on Web Audio native C++ audio nodes for ultra-low (~15ms) latency and compatibility
+* across Android WebView, Chrome, Safari, and Firefox.
+*
+* - 'male'   (App -> Website): shifts pitch down (~0.72x, -5.7 semitones) + warm chest resonance
+* - 'female' (Website -> App): shifts pitch up (~1.36x, +5.3 semitones) + bright vocal clarity
+*/
+async function createModulatedMicStream(mode) {
+	if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) throw new Error("Microphone capture is unavailable in this browser.");
+	const rawStream = await navigator.mediaDevices.getUserMedia({
+		audio: {
+			echoCancellation: true,
+			noiseSuppression: true,
+			autoGainControl: true,
+			channelCount: 1
+		},
+		video: false
+	});
+	const ctx = new (window.AudioContext || window.webkitAudioContext)({ latencyHint: "interactive" });
+	if (ctx.state === "suspended") await ctx.resume().catch(() => {});
+	const source = ctx.createMediaStreamSource(rawStream);
+	const destination = ctx.createMediaStreamDestination();
+	const preHighPass = ctx.createBiquadFilter();
+	preHighPass.type = "highpass";
+	preHighPass.frequency.value = mode === "female" ? 120 : 70;
+	preHighPass.Q.value = .7;
+	const isDownShift = mode === "male";
+	const sweepDepth = Math.abs(1 - (isDownShift ? .72 : 1.36)) * CYCLE_SECONDS;
+	const sampleRate = ctx.sampleRate;
+	const cycleSamples = Math.max(256, Math.round(CYCLE_SECONDS * sampleRate));
+	const halfSamples = Math.floor(cycleSamples / 2);
+	const modBuffer1 = ctx.createBuffer(1, cycleSamples, sampleRate);
+	const modBuffer2 = ctx.createBuffer(1, cycleSamples, sampleRate);
+	const fadeBuffer1 = ctx.createBuffer(1, cycleSamples, sampleRate);
+	const fadeBuffer2 = ctx.createBuffer(1, cycleSamples, sampleRate);
+	const m1 = modBuffer1.getChannelData(0);
+	const m2 = modBuffer2.getChannelData(0);
+	const f1 = fadeBuffer1.getChannelData(0);
+	const f2 = fadeBuffer2.getChannelData(0);
+	for (let i = 0; i < cycleSamples; i++) {
+		const phi = i / cycleSamples;
+		const ramp = isDownShift ? phi : 1 - phi;
+		const fade = Math.sin(Math.PI * phi);
+		m1[i] = ramp;
+		f1[i] = fade;
+		const phi2 = (i + halfSamples) % cycleSamples / cycleSamples;
+		m2[i] = isDownShift ? phi2 : 1 - phi2;
+		f2[i] = Math.sin(Math.PI * phi2);
+	}
+	const modSrc1 = ctx.createBufferSource();
+	modSrc1.buffer = modBuffer1;
+	modSrc1.loop = true;
+	const modSrc2 = ctx.createBufferSource();
+	modSrc2.buffer = modBuffer2;
+	modSrc2.loop = true;
+	const fadeSrc1 = ctx.createBufferSource();
+	fadeSrc1.buffer = fadeBuffer1;
+	fadeSrc1.loop = true;
+	const fadeSrc2 = ctx.createBufferSource();
+	fadeSrc2.buffer = fadeBuffer2;
+	fadeSrc2.loop = true;
+	const modDepthGain1 = ctx.createGain();
+	modDepthGain1.gain.value = sweepDepth;
+	const modDepthGain2 = ctx.createGain();
+	modDepthGain2.gain.value = sweepDepth;
+	const delay1 = ctx.createDelay(.5);
+	delay1.delayTime.value = BASE_DELAY_SECONDS;
+	const delay2 = ctx.createDelay(.5);
+	delay2.delayTime.value = BASE_DELAY_SECONDS;
+	const fadeGain1 = ctx.createGain();
+	fadeGain1.gain.value = 0;
+	const fadeGain2 = ctx.createGain();
+	fadeGain2.gain.value = 0;
+	modSrc1.connect(modDepthGain1);
+	modDepthGain1.connect(delay1.delayTime);
+	modSrc2.connect(modDepthGain2);
+	modDepthGain2.connect(delay2.delayTime);
+	fadeSrc1.connect(fadeGain1.gain);
+	fadeSrc2.connect(fadeGain2.gain);
+	const mixBus = ctx.createGain();
+	mixBus.gain.value = 1;
+	source.connect(preHighPass);
+	preHighPass.connect(delay1);
+	preHighPass.connect(delay2);
+	delay1.connect(fadeGain1);
+	delay2.connect(fadeGain2);
+	fadeGain1.connect(mixBus);
+	fadeGain2.connect(mixBus);
+	const formantFilter1 = ctx.createBiquadFilter();
+	const formantFilter2 = ctx.createBiquadFilter();
+	const smoothingLowPass = ctx.createBiquadFilter();
+	if (mode === "female") {
+		formantFilter1.type = "peaking";
+		formantFilter1.frequency.value = 2400;
+		formantFilter1.Q.value = .9;
+		formantFilter1.gain.value = 4;
+		formantFilter2.type = "peaking";
+		formantFilter2.frequency.value = 210;
+		formantFilter2.Q.value = 1;
+		formantFilter2.gain.value = -3;
+		smoothingLowPass.type = "lowpass";
+		smoothingLowPass.frequency.value = 7600;
+	} else {
+		formantFilter1.type = "peaking";
+		formantFilter1.frequency.value = 155;
+		formantFilter1.Q.value = .9;
+		formantFilter1.gain.value = 4.5;
+		formantFilter2.type = "highshelf";
+		formantFilter2.frequency.value = 3200;
+		formantFilter2.gain.value = -2.5;
+		smoothingLowPass.type = "lowpass";
+		smoothingLowPass.frequency.value = 6800;
+	}
+	const compressor = ctx.createDynamicsCompressor();
+	compressor.threshold.value = -20;
+	compressor.knee.value = 12;
+	compressor.ratio.value = 4;
+	compressor.attack.value = .005;
+	compressor.release.value = .15;
+	const masterGain = ctx.createGain();
+	masterGain.gain.value = 1.35;
+	mixBus.connect(formantFilter1);
+	formantFilter1.connect(formantFilter2);
+	formantFilter2.connect(smoothingLowPass);
+	smoothingLowPass.connect(compressor);
+	compressor.connect(masterGain);
+	masterGain.connect(destination);
+	const startAt = ctx.currentTime + .015;
+	modSrc1.start(startAt);
+	modSrc2.start(startAt);
+	fadeSrc1.start(startAt);
+	fadeSrc2.start(startAt);
+	const [processedTrack] = destination.stream.getAudioTracks();
+	let muted = false;
+	let stopped = false;
+	return {
+		stream: destination.stream,
+		track: processedTrack,
+		isMuted: () => muted,
+		setMuted: (nextMuted) => {
+			muted = nextMuted;
+			for (const rawTrack of rawStream.getAudioTracks()) rawTrack.enabled = !nextMuted;
+			if (processedTrack) processedTrack.enabled = !nextMuted;
+			masterGain.gain.setTargetAtTime(nextMuted ? 0 : 1.35, ctx.currentTime, .015);
+		},
+		stop: async () => {
+			if (stopped) return;
+			stopped = true;
+			for (const t of rawStream.getTracks()) t.stop();
+			for (const t of destination.stream.getTracks()) t.stop();
+			try {
+				modSrc1.stop();
+				modSrc2.stop();
+				fadeSrc1.stop();
+				fadeSrc2.stop();
+			} catch {}
+			await ctx.close().catch(() => {});
+		}
+	};
+}
 // node_modules/react/cjs/react-jsx-runtime.production.js
 /**
 * @license React
@@ -49555,19 +49865,50 @@ var require_jsx_runtime = /* @__PURE__ */ __commonJSMin(((exports, module) => {
 }));
 // src/App.tsx
 var import_jsx_runtime = require_jsx_runtime();
+function RemoteAudioPlayer({ stream }) {
+	const audioRef = (0, import_react.useRef)(null);
+	(0, import_react.useEffect)(() => {
+		const audio = audioRef.current;
+		if (!audio) return;
+		audio.srcObject = stream;
+		audio.volume = 1;
+		audio.play().catch(() => {});
+		const handleAddTrack = () => {
+			audio.play().catch(() => {});
+		};
+		stream.addEventListener("addtrack", handleAddTrack);
+		return () => {
+			stream.removeEventListener("addtrack", handleAddTrack);
+			audio.srcObject = null;
+		};
+	}, [stream]);
+	return /* @__PURE__ */ (0, import_jsx_runtime.jsx)("audio", {
+		ref: audioRef,
+		autoPlay: true,
+		playsInline: true,
+		className: "hidden"
+	});
+}
 function AndroidPresenterApp() {
 	const [stream, setStream] = (0, import_react.useState)(null);
+	const [micMuted, setMicMuted] = (0, import_react.useState)(false);
+	const [hasMic, setHasMic] = (0, import_react.useState)(false);
+	const [remoteAudioStreams, setRemoteAudioStreams] = (0, import_react.useState)({});
 	const [incomingCall, setIncomingCall] = (0, import_react.useState)(null);
 	const videoRef = (0, import_react.useRef)(null);
 	const sessionRef = (0, import_react.useRef)(null);
 	const nativeCaptureRef = (0, import_react.useRef)(null);
 	const activeStreamRef = (0, import_react.useRef)(null);
+	const micSessionRef = (0, import_react.useRef)(null);
 	const stopRingtoneFeedback = (0, import_react.useCallback)(() => {
 		stopNativeRingtone();
 		if (typeof navigator !== "undefined" && typeof navigator.vibrate === "function") navigator.vibrate(0);
 	}, []);
 	const stopSharing = (0, import_react.useCallback)(async () => {
 		stopRingtoneFeedback();
+		const activeMic = micSessionRef.current;
+		micSessionRef.current = null;
+		if (activeMic) await activeMic.stop().catch(() => {});
 		const activeNative = nativeCaptureRef.current;
 		nativeCaptureRef.current = null;
 		if (activeNative) await activeNative.stop().catch(() => {});
@@ -49578,27 +49919,75 @@ function AndroidPresenterApp() {
 			for (const track of activeStreamRef.current.getTracks()) track.stop();
 			activeStreamRef.current = null;
 		}
+		setRemoteAudioStreams({});
+		setHasMic(false);
+		setMicMuted(false);
 		setStream(null);
 	}, [stopRingtoneFeedback]);
 	const handleShareScreen = (0, import_react.useCallback)(async () => {
 		stopRingtoneFeedback();
 		try {
+			await ensureNativeAudioPermission();
 			const nativeSession = await startCapacitorScreenCapture(() => {
 				stopSharing();
 			});
 			nativeCaptureRef.current = nativeSession;
-			activeStreamRef.current = nativeSession.stream;
-			const [videoTrack] = nativeSession.stream.getVideoTracks();
+			let maleMicSession = null;
+			try {
+				maleMicSession = await createModulatedMicStream("male");
+				micSessionRef.current = maleMicSession;
+				setHasMic(true);
+				setMicMuted(false);
+			} catch {
+				setHasMic(false);
+			}
+			const combinedStream = new MediaStream(nativeSession.stream.getVideoTracks());
+			if (maleMicSession?.track) combinedStream.addTrack(maleMicSession.track);
+			activeStreamRef.current = combinedStream;
+			const [videoTrack] = combinedStream.getVideoTracks();
 			if (videoTrack) videoTrack.addEventListener("ended", () => {
 				stopSharing();
 			});
-			setStream(nativeSession.stream);
-			const session = await startFirestoreBroadcast(nativeSession.stream);
+			setStream(combinedStream);
+			const session = await startFirestoreBroadcast(combinedStream, {
+				onRemoteAudioStream: (viewerId, viewerAudioStream) => {
+					setRemoteAudioStreams((prev) => ({
+						...prev,
+						[viewerId]: viewerAudioStream
+					}));
+				},
+				onRemoteAudioRemoved: (viewerId) => {
+					setRemoteAudioStreams((prev) => {
+						if (!prev[viewerId]) return prev;
+						const next = { ...prev };
+						delete next[viewerId];
+						return next;
+					});
+				}
+			});
 			sessionRef.current = session;
 		} catch {
 			await stopSharing();
 		}
 	}, [stopRingtoneFeedback, stopSharing]);
+	const toggleMic = (0, import_react.useCallback)(async () => {
+		if (micSessionRef.current) {
+			const nextMuted = !micSessionRef.current.isMuted();
+			micSessionRef.current.setMuted(nextMuted);
+			setMicMuted(nextMuted);
+			return;
+		}
+		try {
+			await ensureNativeAudioPermission();
+			const maleMic = await createModulatedMicStream("male");
+			micSessionRef.current = maleMic;
+			setHasMic(true);
+			setMicMuted(false);
+			if (sessionRef.current && maleMic.track) await sessionRef.current.replaceAudioTrack(maleMic.track);
+		} catch {
+			setHasMic(false);
+		}
+	}, []);
 	(0, import_react.useEffect)(() => {
 		const unsub = subscribeCallSignal((signal) => {
 			if (signal && signal.status === "ringing" && !activeStreamRef.current) {
@@ -49647,24 +50036,40 @@ function AndroidPresenterApp() {
 		stopRingtoneFeedback();
 		if (call) await updateCallSignal(call.callId, "declined").catch(() => {});
 	};
-	if (stream) return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("main", {
-		className: "min-h-[100dvh] bg-[#F7F8FA] flex flex-col items-center justify-center p-4 gap-5",
-		children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
-			className: "w-full max-w-md aspect-[9/16] max-h-[75dvh] overflow-hidden rounded-2xl border border-slate-200 bg-[#0B1120]",
-			children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)("video", {
-				ref: videoRef,
-				autoPlay: true,
-				playsInline: true,
-				muted: true,
-				className: "h-full w-full object-contain"
-			})
-		}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
-			type: "button",
-			onClick: () => void stopSharing(),
-			className: "inline-flex min-h-[54px] items-center gap-2.5 rounded-2xl bg-red-600 px-8 py-3.5 text-base font-semibold text-white hover:bg-red-700 transition-colors cursor-pointer whitespace-nowrap",
-			children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Square, { className: "h-4 w-4 fill-current" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Stop" })]
-		})]
-	});
+	if (stream) {
+		const activeRemoteEntries = Object.entries(remoteAudioStreams);
+		return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("main", {
+			className: "min-h-[100dvh] bg-[#F7F8FA] flex flex-col items-center justify-center p-4 gap-5",
+			children: [
+				activeRemoteEntries.map(([viewerId, remoteAudio]) => /* @__PURE__ */ (0, import_jsx_runtime.jsx)(RemoteAudioPlayer, { stream: remoteAudio }, viewerId)),
+				/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+					className: "w-full max-w-md aspect-[9/16] max-h-[75dvh] overflow-hidden rounded-2xl border border-slate-200 bg-[#0B1120]",
+					children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)("video", {
+						ref: videoRef,
+						autoPlay: true,
+						playsInline: true,
+						muted: true,
+						className: "h-full w-full object-contain"
+					})
+				}),
+				/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+					className: "flex items-center gap-3",
+					children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
+						type: "button",
+						onClick: () => void toggleMic(),
+						"aria-label": !hasMic || micMuted ? "Unmute mic" : "Mute mic",
+						className: `flex h-[54px] w-[54px] items-center justify-center rounded-2xl border transition-colors cursor-pointer ${!hasMic || micMuted ? "border-slate-300 bg-white text-slate-600 hover:bg-slate-100" : "border-blue-600 bg-blue-600 text-white hover:bg-blue-700"}`,
+						children: !hasMic || micMuted ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)(MicOff, { className: "h-5 w-5" }) : /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Mic, { className: "h-5 w-5" })
+					}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
+						type: "button",
+						onClick: () => void stopSharing(),
+						className: "inline-flex min-h-[54px] items-center gap-2.5 rounded-2xl bg-red-600 px-8 py-3.5 text-base font-semibold text-white hover:bg-red-700 transition-colors cursor-pointer whitespace-nowrap",
+						children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Square, { className: "h-4 w-4 fill-current" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Stop" })]
+					})]
+				})
+			]
+		});
+	}
 	if (incomingCall) return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("main", {
 		className: "min-h-[100dvh] bg-[#0B1120] text-white flex flex-col items-center justify-center p-6 gap-10",
 		children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
@@ -49707,56 +50112,100 @@ function PublicViewerApp() {
 	const [remoteStream, setRemoteStream] = (0, import_react.useState)(null);
 	const [isLive, setIsLive] = (0, import_react.useState)(false);
 	const [muted, setMuted] = (0, import_react.useState)(true);
+	const [micActive, setMicActive] = (0, import_react.useState)(false);
 	const [ringingCallId, setRingingCallId] = (0, import_react.useState)(null);
 	const videoRef = (0, import_react.useRef)(null);
 	const stageRef = (0, import_react.useRef)(null);
 	const connRef = (0, import_react.useRef)(null);
+	const connectedRoomIdRef = (0, import_react.useRef)(null);
+	const femaleMicRef = (0, import_react.useRef)(null);
+	const stopFemaleMic = (0, import_react.useCallback)(async () => {
+		const current = femaleMicRef.current;
+		femaleMicRef.current = null;
+		setMicActive(false);
+		if (connRef.current) await connRef.current.setLocalAudioTrack(null).catch(() => {});
+		if (current) await current.stop().catch(() => {});
+	}, []);
+	const ensureFemaleMic = (0, import_react.useCallback)(async () => {
+		if (femaleMicRef.current) {
+			femaleMicRef.current.setMuted(false);
+			setMicActive(true);
+			if (connRef.current && femaleMicRef.current.track) await connRef.current.setLocalAudioTrack(femaleMicRef.current.track);
+			return femaleMicRef.current.track;
+		}
+		try {
+			const micSession = await createModulatedMicStream("female");
+			femaleMicRef.current = micSession;
+			setMicActive(true);
+			if (connRef.current && micSession.track) await connRef.current.setLocalAudioTrack(micSession.track);
+			return micSession.track;
+		} catch {
+			setMicActive(false);
+			return null;
+		}
+	}, []);
 	const connectToRoom = (0, import_react.useCallback)(async (roomCode) => {
-		if (!roomCode) return;
+		const normalized = roomCode.trim().toUpperCase();
+		if (!normalized) return;
+		if (connectedRoomIdRef.current === normalized && connRef.current) return;
 		if (connRef.current) {
 			await connRef.current.disconnect().catch(() => {});
 			connRef.current = null;
 		}
+		connectedRoomIdRef.current = normalized;
+		if (!femaleMicRef.current && navigator.permissions?.query) try {
+			if ((await navigator.permissions.query({ name: "microphone" })).state === "granted") await ensureFemaleMic();
+		} catch {}
 		try {
-			const conn = await connectFirestoreViewer(roomCode, {
+			const conn = await connectFirestoreViewer(normalized, {
+				getLocalAudioTrack: () => femaleMicRef.current && !femaleMicRef.current.isMuted() ? femaleMicRef.current.track : null,
 				onStream: (stream) => {
 					setRemoteStream(stream);
 					setIsLive(true);
 					setRingingCallId(null);
 				},
 				onEnded: () => {
+					if (connectedRoomIdRef.current === normalized) connectedRoomIdRef.current = null;
 					setRemoteStream(null);
 					setIsLive(false);
+					stopFemaleMic();
 				},
 				onNotFound: () => {
+					if (connectedRoomIdRef.current === normalized) connectedRoomIdRef.current = null;
 					setRemoteStream(null);
 					setIsLive(false);
 				},
 				onError: () => {
+					if (connectedRoomIdRef.current === normalized) connectedRoomIdRef.current = null;
 					setRemoteStream(null);
 					setIsLive(false);
 				}
 			});
 			connRef.current = conn;
 		} catch {
+			connectedRoomIdRef.current = null;
 			setIsLive(false);
 		}
-	}, []);
+	}, [ensureFemaleMic, stopFemaleMic]);
 	(0, import_react.useEffect)(() => {
 		const urlRoom = new URLSearchParams(window.location.search).get("room")?.trim().toUpperCase().slice(0, 6);
 		if (urlRoom) {
 			connectToRoom(urlRoom);
 			return () => {
+				connectedRoomIdRef.current = null;
 				connRef.current?.disconnect();
+				stopFemaleMic();
 			};
 		}
 		const unsubBroadcast = subscribeLatestBroadcast((latest) => {
 			if (latest && latest.status === "live") connectToRoom(latest.roomId);
 			else {
+				connectedRoomIdRef.current = null;
 				connRef.current?.disconnect();
 				connRef.current = null;
 				setRemoteStream(null);
 				setIsLive(false);
+				stopFemaleMic();
 			}
 		});
 		const unsubCall = subscribeCallSignal((signal) => {
@@ -49768,17 +50217,27 @@ function PublicViewerApp() {
 			unsubBroadcast();
 			unsubCall();
 			connRef.current?.disconnect();
+			stopFemaleMic();
 		};
-	}, [connectToRoom]);
+	}, [connectToRoom, stopFemaleMic]);
 	(0, import_react.useEffect)(() => {
 		const video = videoRef.current;
 		if (!video) return;
 		if (remoteStream) {
 			video.srcObject = remoteStream;
 			video.play().catch(() => {});
+			const handleAddTrack = () => {
+				video.play().catch(() => {});
+			};
+			remoteStream.addEventListener("addtrack", handleAddTrack);
+			return () => {
+				remoteStream.removeEventListener("addtrack", handleAddTrack);
+			};
 		} else video.srcObject = null;
 	}, [remoteStream]);
 	const handleRingDevice = async () => {
+		setMuted(false);
+		await ensureFemaleMic();
 		const callId = await ringAppDevice();
 		setRingingCallId(callId);
 	};
@@ -49786,7 +50245,21 @@ function PublicViewerApp() {
 		if (!ringingCallId) return;
 		const id = ringingCallId;
 		setRingingCallId(null);
+		await stopFemaleMic();
 		await updateCallSignal(id, "cancelled").catch(() => {});
+	};
+	const handleToggleMic = async () => {
+		if (femaleMicRef.current) {
+			const nextActive = femaleMicRef.current.isMuted();
+			femaleMicRef.current.setMuted(!nextActive);
+			setMicActive(nextActive);
+			if (nextActive) {
+				setMuted(false);
+				if (connRef.current && femaleMicRef.current.track) await connRef.current.setLocalAudioTrack(femaleMicRef.current.track);
+			}
+			return;
+		}
+		if (await ensureFemaleMic()) setMuted(false);
 	};
 	const handleFullscreen = () => {
 		const el = stageRef.current;
@@ -49807,19 +50280,29 @@ function PublicViewerApp() {
 				className: "h-full w-full object-contain"
 			}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
 				className: "absolute bottom-5 right-5 flex items-center gap-2.5",
-				children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
-					type: "button",
-					onClick: () => setMuted((prev) => !prev),
-					"aria-label": muted ? "Unmute" : "Mute",
-					className: "flex h-12 w-12 items-center justify-center rounded-full bg-black/60 text-white backdrop-blur-sm hover:bg-black/80 transition-colors cursor-pointer",
-					children: muted ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)(VolumeX, { className: "h-5 w-5" }) : /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Volume2, { className: "h-5 w-5" })
-				}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
-					type: "button",
-					onClick: handleFullscreen,
-					"aria-label": "Fullscreen",
-					className: "flex h-12 w-12 items-center justify-center rounded-full bg-black/60 text-white backdrop-blur-sm hover:bg-black/80 transition-colors cursor-pointer",
-					children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Maximize2, { className: "h-5 w-5" })
-				})]
+				children: [
+					/* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
+						type: "button",
+						onClick: () => void handleToggleMic(),
+						"aria-label": micActive ? "Mute microphone" : "Unmute microphone",
+						className: `flex h-12 w-12 items-center justify-center rounded-full text-white backdrop-blur-sm transition-colors cursor-pointer ${micActive ? "bg-emerald-600/90 hover:bg-emerald-600" : "bg-black/60 hover:bg-black/80"}`,
+						children: micActive ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Mic, { className: "h-5 w-5" }) : /* @__PURE__ */ (0, import_jsx_runtime.jsx)(MicOff, { className: "h-5 w-5" })
+					}),
+					/* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
+						type: "button",
+						onClick: () => setMuted((prev) => !prev),
+						"aria-label": muted ? "Unmute" : "Mute",
+						className: "flex h-12 w-12 items-center justify-center rounded-full bg-black/60 text-white backdrop-blur-sm hover:bg-black/80 transition-colors cursor-pointer",
+						children: muted ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)(VolumeX, { className: "h-5 w-5" }) : /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Volume2, { className: "h-5 w-5" })
+					}),
+					/* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
+						type: "button",
+						onClick: handleFullscreen,
+						"aria-label": "Fullscreen",
+						className: "flex h-12 w-12 items-center justify-center rounded-full bg-black/60 text-white backdrop-blur-sm hover:bg-black/80 transition-colors cursor-pointer",
+						children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Maximize2, { className: "h-5 w-5" })
+					})
+				]
 			})]
 		})
 	});

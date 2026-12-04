@@ -44,7 +44,9 @@
     --color-emerald-700: oklch(50.8% .118 165.612);
     --color-blue-600: oklch(54.6% .245 262.881);
     --color-blue-700: oklch(48.8% .243 264.376);
+    --color-slate-100: oklch(96.8% .007 247.896);
     --color-slate-200: oklch(92.9% .013 255.508);
+    --color-slate-300: oklch(86.9% .022 252.894);
     --color-slate-600: oklch(44.6% .043 257.281);
     --color-slate-700: oklch(37.2% .044 257.287);
     --color-slate-900: oklch(20.8% .042 265.755);
@@ -384,6 +386,10 @@
     display: flex;
   }
 
+  .hidden {
+    display: none;
+  }
+
   .inline-flex {
     display: inline-flex;
   }
@@ -422,6 +428,10 @@
 
   .h-20 {
     height: calc(var(--spacing) * 20);
+  }
+
+  .h-\[54px\] {
+    height: 54px;
   }
 
   .h-\[100dvh\] {
@@ -490,6 +500,10 @@
 
   .w-20 {
     width: calc(var(--spacing) * 20);
+  }
+
+  .w-\[54px\] {
+    width: 54px;
   }
 
   .w-full {
@@ -565,8 +579,16 @@
     border-width: 1px;
   }
 
+  .border-blue-600 {
+    border-color: var(--color-blue-600);
+  }
+
   .border-slate-200 {
     border-color: var(--color-slate-200);
+  }
+
+  .border-slate-300 {
+    border-color: var(--color-slate-300);
   }
 
   .bg-\[\#0B1120\] {
@@ -606,6 +628,16 @@
   @supports (color: color-mix(in lab, red, red)) {
     .bg-emerald-600\/20 {
       background-color: color-mix(in oklab, var(--color-emerald-600) 20%, transparent);
+    }
+  }
+
+  .bg-emerald-600\/90 {
+    background-color: #009767e6;
+  }
+
+  @supports (color: color-mix(in lab, red, red)) {
+    .bg-emerald-600\/90 {
+      background-color: color-mix(in oklab, var(--color-emerald-600) 90%, transparent);
     }
   }
 
@@ -805,12 +837,20 @@
       background-color: var(--color-blue-700);
     }
 
+    .hover\:bg-emerald-600:hover {
+      background-color: var(--color-emerald-600);
+    }
+
     .hover\:bg-emerald-700:hover {
       background-color: var(--color-emerald-700);
     }
 
     .hover\:bg-red-700:hover {
       background-color: var(--color-red-700);
+    }
+
+    .hover\:bg-slate-100:hover {
+      background-color: var(--color-slate-100);
     }
   }
 

@@ -37,13 +37,23 @@ export function generatePeerId(): string {
 
 export interface BroadcasterSession {
   roomCode: string;
+  replaceAudioTrack: (track: MediaStreamTrack | null) => Promise<void>;
   stop: () => Promise<void>;
+}
+
+export interface BroadcasterCallbacks {
+  onError?: (err: unknown) => void;
+  onRemoteAudioStream?: (viewerId: string, stream: MediaStream) => void;
+  onRemoteAudioRemoved?: (viewerId: string) => void;
 }
 
 export async function startFirestoreBroadcast(
   stream: MediaStream,
-  onError?: (err: unknown) => void,
+  callbacks?: BroadcasterCallbacks | ((err: unknown) => void),
 ): Promise<BroadcasterSession> {
+  const opts: BroadcasterCallbacks =
+    typeof callbacks === 'function' ? { onError: callbacks } : (callbacks ?? {});
+
   const roomCode = generateRoomCode();
   const broadcasterId = generatePeerId();
   const roomPath = `screen_rooms/${roomCode}`;
@@ -74,9 +84,11 @@ export async function startFirestoreBroadcast(
   }
 
   const peers = new Map<string, RTCPeerConnection>();
+  const audioSenders = new Map<string, RTCRtpSender>();
   const viewerUnsubs = new Map<string, Unsubscribe[]>();
   const handledAnswers = new Set<string>();
   const offeredViewers = new Set<string>();
+  let currentAudioTrack: MediaStreamTrack | null = stream.getAudioTracks()[0] ?? null;
   let stopped = false;
 
   const viewersColPath = `screen_rooms/${roomCode}/viewers`;
@@ -112,12 +124,13 @@ export async function startFirestoreBroadcast(
       }
     },
     (error) => {
-      onError?.(error);
+      opts.onError?.(error);
       handleFirestoreError(error, OperationType.LIST, viewersColPath);
     },
   );
 
   function cleanupViewer(viewerId: string): void {
+    audioSenders.delete(viewerId);
     const pc = peers.get(viewerId);
     if (pc) {
       pc.close();
@@ -128,6 +141,7 @@ export async function startFirestoreBroadcast(
       for (const unsub of unsubs) unsub();
       viewerUnsubs.delete(viewerId);
     }
+    opts.onRemoteAudioRemoved?.(viewerId);
   }
 
   async function setupPeerForViewer(viewerId: string): Promise<void> {
@@ -135,9 +149,58 @@ export async function startFirestoreBroadcast(
     const pc = new RTCPeerConnection(ICE_SERVERS);
     peers.set(viewerId, pc);
 
-    for (const track of stream.getTracks()) {
-      pc.addTrack(track, stream);
+    for (const videoTrack of stream.getVideoTracks()) {
+      const videoSender = pc.addTrack(videoTrack, stream);
+      try {
+        const params = videoSender.getParameters();
+        if (!params.encodings || params.encodings.length === 0) {
+          params.encodings = [{}];
+        }
+        params.encodings[0].maxBitrate = 2_500_000;
+        params.encodings[0].maxFramerate = 24;
+        params.degradationPreference = 'maintain-resolution';
+        void videoSender.setParameters(params).catch(() => {});
+      } catch {
+        // Ignore on browsers with immutable sender parameters
+      }
     }
+
+    let sender: RTCRtpSender;
+    if (currentAudioTrack) {
+      sender = pc.addTrack(currentAudioTrack, stream);
+    } else {
+      const transceiver = pc.addTransceiver('audio', { direction: 'sendrecv' });
+      sender = transceiver.sender;
+    }
+    audioSenders.set(viewerId, sender);
+
+    const remoteAudioStream = new MediaStream();
+    pc.ontrack = (event) => {
+      if (stopped) return;
+      const receiver = event.receiver as RTCRtpReceiver & {
+        playoutDelayHint?: number;
+        jitterBufferTarget?: number;
+      };
+      if (receiver && 'playoutDelayHint' in receiver) {
+        try {
+          receiver.playoutDelayHint = 0.04;
+        } catch {
+          // Ignore unsupported hint
+        }
+      }
+      if (event.track.kind === 'audio') {
+        if (!remoteAudioStream.getTracks().some((t) => t.id === event.track.id)) {
+          remoteAudioStream.addTrack(event.track);
+        }
+        opts.onRemoteAudioStream?.(viewerId, remoteAudioStream);
+      }
+    };
+
+    pc.onconnectionstatechange = () => {
+      if (pc.connectionState === 'failed' || pc.connectionState === 'closed') {
+        cleanupViewer(viewerId);
+      }
+    };
 
     const offerCandidatesRef = collection(
       db,
@@ -217,12 +280,18 @@ export async function startFirestoreBroadcast(
         updatedAt: serverTimestamp(),
       }).catch((err) => handleFirestoreError(err, OperationType.UPDATE, viewerDocPath));
     } catch (err) {
-      onError?.(err);
+      opts.onError?.(err);
     }
   }
 
   return {
     roomCode,
+    replaceAudioTrack: async (track: MediaStreamTrack | null) => {
+      currentAudioTrack = track;
+      await Promise.all(
+        [...audioSenders.values()].map((sender) => sender.replaceTrack(track).catch(() => {})),
+      );
+    },
     stop: async () => {
       if (stopped) return;
       stopped = true;
@@ -255,12 +324,14 @@ export async function startFirestoreBroadcast(
 }
 
 export interface ViewerConnection {
+  setLocalAudioTrack: (track: MediaStreamTrack | null) => Promise<void>;
   disconnect: () => Promise<void>;
 }
 
 export async function connectFirestoreViewer(
   roomCode: string,
   callbacks: {
+    getLocalAudioTrack?: () => MediaStreamTrack | null;
     onStream: (stream: MediaStream) => void;
     onEnded: () => void;
     onNotFound: () => void;
@@ -280,7 +351,10 @@ export async function connectFirestoreViewer(
 
   if (!roomSnap.exists() || roomSnap.data()?.status !== 'live') {
     callbacks.onNotFound();
-    return { disconnect: async () => {} };
+    return {
+      setLocalAudioTrack: async () => {},
+      disconnect: async () => {},
+    };
   }
 
   const viewerId = generatePeerId();
@@ -289,15 +363,32 @@ export async function connectFirestoreViewer(
 
   const pc = new RTCPeerConnection(ICE_SERVERS);
   const inboundStream = new MediaStream();
+  let audioTransceiver: RTCRtpTransceiver | null = null;
+  let pendingLocalAudioTrack: MediaStreamTrack | null = callbacks.getLocalAudioTrack?.() ?? null;
   let disconnected = false;
   let handledOffer = false;
 
   pc.ontrack = (event) => {
-    if (event.streams && event.streams[0]) {
-      callbacks.onStream(event.streams[0]);
-    } else {
+    const receiver = event.receiver as RTCRtpReceiver & {
+      playoutDelayHint?: number;
+      jitterBufferTarget?: number;
+    };
+    if (receiver && 'playoutDelayHint' in receiver) {
+      try {
+        receiver.playoutDelayHint = 0.04;
+      } catch {
+        // Ignore unsupported hint
+      }
+    }
+    if (!inboundStream.getTracks().some((t) => t.id === event.track.id)) {
       inboundStream.addTrack(event.track);
-      callbacks.onStream(inboundStream);
+    }
+    callbacks.onStream(inboundStream);
+  };
+
+  pc.onconnectionstatechange = () => {
+    if (!disconnected && pc.connectionState === 'failed') {
+      callbacks.onEnded();
     }
   };
 
@@ -404,6 +495,29 @@ export async function connectFirestoreViewer(
           await pc.setRemoteDescription(
             new RTCSessionDescription({ type: 'offer', sdp: data.offerSdp }),
           );
+
+          audioTransceiver =
+            pc
+              .getTransceivers()
+              .find(
+                (t) =>
+                  t.receiver.track?.kind === 'audio' ||
+                  t.sender.track?.kind === 'audio',
+              ) ?? null;
+
+          if (audioTransceiver) {
+            if (
+              audioTransceiver.direction === 'recvonly' ||
+              audioTransceiver.direction === 'inactive'
+            ) {
+              audioTransceiver.direction = 'sendrecv';
+            }
+            const trackToSend = callbacks.getLocalAudioTrack?.() ?? pendingLocalAudioTrack;
+            if (trackToSend) {
+              await audioTransceiver.sender.replaceTrack(trackToSend).catch(() => {});
+            }
+          }
+
           const answer = await pc.createAnswer();
           await pc.setLocalDescription(answer);
           await updateDoc(viewerRef, {
@@ -423,6 +537,17 @@ export async function connectFirestoreViewer(
   );
 
   return {
+    setLocalAudioTrack: async (track: MediaStreamTrack | null) => {
+      pendingLocalAudioTrack = track;
+      if (disconnected || !audioTransceiver) return;
+      if (
+        audioTransceiver.direction === 'recvonly' ||
+        audioTransceiver.direction === 'inactive'
+      ) {
+        audioTransceiver.direction = 'sendrecv';
+      }
+      await audioTransceiver.sender.replaceTrack(track).catch(() => {});
+    },
     disconnect: async () => {
       if (disconnected) return;
       disconnected = true;

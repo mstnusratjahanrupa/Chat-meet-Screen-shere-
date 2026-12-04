@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Maximize2,
+  Mic,
+  MicOff,
   Monitor,
   Phone,
   PhoneCall,
@@ -10,6 +12,7 @@ import {
   VolumeX,
 } from 'lucide-react';
 import {
+  ensureNativeAudioPermission,
   isNativeAndroidCapacitor,
   startCapacitorScreenCapture,
   startNativeRingtone,
@@ -27,15 +30,43 @@ import {
   type CallSignalData,
   type ViewerConnection,
 } from './lib/firebaseWebRtc';
+import { createModulatedMicStream, type ModulatedMicSession } from './lib/voiceChanger';
+
+function RemoteAudioPlayer({ stream }: { stream: MediaStream }) {
+  const audioRef = useRef<HTMLAudioElement | null>(null);
+
+  useEffect(() => {
+    const audio = audioRef.current;
+    if (!audio) return;
+    audio.srcObject = stream;
+    audio.volume = 1;
+    audio.play().catch(() => {});
+
+    const handleAddTrack = () => {
+      audio.play().catch(() => {});
+    };
+    stream.addEventListener('addtrack', handleAddTrack);
+    return () => {
+      stream.removeEventListener('addtrack', handleAddTrack);
+      audio.srcObject = null;
+    };
+  }, [stream]);
+
+  return <audio ref={audioRef} autoPlay playsInline className="hidden" />;
+}
 
 function AndroidPresenterApp() {
   const [stream, setStream] = useState<MediaStream | null>(null);
+  const [micMuted, setMicMuted] = useState(false);
+  const [hasMic, setHasMic] = useState(false);
+  const [remoteAudioStreams, setRemoteAudioStreams] = useState<Record<string, MediaStream>>({});
   const [incomingCall, setIncomingCall] = useState<CallSignalData | null>(null);
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const sessionRef = useRef<BroadcasterSession | null>(null);
   const nativeCaptureRef = useRef<CapacitorCaptureSession | null>(null);
   const activeStreamRef = useRef<MediaStream | null>(null);
+  const micSessionRef = useRef<ModulatedMicSession | null>(null);
 
   const stopRingtoneFeedback = useCallback(() => {
     void stopNativeRingtone();
@@ -46,6 +77,12 @@ function AndroidPresenterApp() {
 
   const stopSharing = useCallback(async () => {
     stopRingtoneFeedback();
+
+    const activeMic = micSessionRef.current;
+    micSessionRef.current = null;
+    if (activeMic) {
+      await activeMic.stop().catch(() => {});
+    }
 
     const activeNative = nativeCaptureRef.current;
     nativeCaptureRef.current = null;
@@ -65,32 +102,89 @@ function AndroidPresenterApp() {
       }
       activeStreamRef.current = null;
     }
+
+    setRemoteAudioStreams({});
+    setHasMic(false);
+    setMicMuted(false);
     setStream(null);
   }, [stopRingtoneFeedback]);
 
   const handleShareScreen = useCallback(async () => {
     stopRingtoneFeedback();
     try {
+      await ensureNativeAudioPermission();
+
       const nativeSession = await startCapacitorScreenCapture(() => {
         void stopSharing();
       });
       nativeCaptureRef.current = nativeSession;
-      activeStreamRef.current = nativeSession.stream;
 
-      const [videoTrack] = nativeSession.stream.getVideoTracks();
+      let maleMicSession: ModulatedMicSession | null = null;
+      try {
+        // App voice -> Website is modulated to Male voice
+        maleMicSession = await createModulatedMicStream('male');
+        micSessionRef.current = maleMicSession;
+        setHasMic(true);
+        setMicMuted(false);
+      } catch {
+        setHasMic(false);
+      }
+
+      const combinedStream = new MediaStream(nativeSession.stream.getVideoTracks());
+      if (maleMicSession?.track) {
+        combinedStream.addTrack(maleMicSession.track);
+      }
+
+      activeStreamRef.current = combinedStream;
+
+      const [videoTrack] = combinedStream.getVideoTracks();
       if (videoTrack) {
         videoTrack.addEventListener('ended', () => {
           void stopSharing();
         });
       }
 
-      setStream(nativeSession.stream);
-      const session = await startFirestoreBroadcast(nativeSession.stream);
+      setStream(combinedStream);
+      const session = await startFirestoreBroadcast(combinedStream, {
+        onRemoteAudioStream: (viewerId, viewerAudioStream) => {
+          setRemoteAudioStreams((prev) => ({ ...prev, [viewerId]: viewerAudioStream }));
+        },
+        onRemoteAudioRemoved: (viewerId) => {
+          setRemoteAudioStreams((prev) => {
+            if (!prev[viewerId]) return prev;
+            const next = { ...prev };
+            delete next[viewerId];
+            return next;
+          });
+        },
+      });
       sessionRef.current = session;
     } catch {
       await stopSharing();
     }
   }, [stopRingtoneFeedback, stopSharing]);
+
+  const toggleMic = useCallback(async () => {
+    if (micSessionRef.current) {
+      const nextMuted = !micSessionRef.current.isMuted();
+      micSessionRef.current.setMuted(nextMuted);
+      setMicMuted(nextMuted);
+      return;
+    }
+
+    try {
+      await ensureNativeAudioPermission();
+      const maleMic = await createModulatedMicStream('male');
+      micSessionRef.current = maleMic;
+      setHasMic(true);
+      setMicMuted(false);
+      if (sessionRef.current && maleMic.track) {
+        await sessionRef.current.replaceAudioTrack(maleMic.track);
+      }
+    } catch {
+      setHasMic(false);
+    }
+  }, []);
 
   useEffect(() => {
     const unsub = subscribeCallSignal((signal) => {
@@ -149,8 +243,13 @@ function AndroidPresenterApp() {
   };
 
   if (stream) {
+    const activeRemoteEntries = Object.entries(remoteAudioStreams);
     return (
       <main className="min-h-[100dvh] bg-[#F7F8FA] flex flex-col items-center justify-center p-4 gap-5">
+        {activeRemoteEntries.map(([viewerId, remoteAudio]) => (
+          <RemoteAudioPlayer key={viewerId} stream={remoteAudio} />
+        ))}
+
         <div className="w-full max-w-md aspect-[9/16] max-h-[75dvh] overflow-hidden rounded-2xl border border-slate-200 bg-[#0B1120]">
           <video
             ref={videoRef}
@@ -160,14 +259,30 @@ function AndroidPresenterApp() {
             className="h-full w-full object-contain"
           />
         </div>
-        <button
-          type="button"
-          onClick={() => void stopSharing()}
-          className="inline-flex min-h-[54px] items-center gap-2.5 rounded-2xl bg-red-600 px-8 py-3.5 text-base font-semibold text-white hover:bg-red-700 transition-colors cursor-pointer whitespace-nowrap"
-        >
-          <Square className="h-4 w-4 fill-current" />
-          <span>Stop</span>
-        </button>
+
+        <div className="flex items-center gap-3">
+          <button
+            type="button"
+            onClick={() => void toggleMic()}
+            aria-label={!hasMic || micMuted ? 'Unmute mic' : 'Mute mic'}
+            className={`flex h-[54px] w-[54px] items-center justify-center rounded-2xl border transition-colors cursor-pointer ${
+              !hasMic || micMuted
+                ? 'border-slate-300 bg-white text-slate-600 hover:bg-slate-100'
+                : 'border-blue-600 bg-blue-600 text-white hover:bg-blue-700'
+            }`}
+          >
+            {!hasMic || micMuted ? <MicOff className="h-5 w-5" /> : <Mic className="h-5 w-5" />}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => void stopSharing()}
+            className="inline-flex min-h-[54px] items-center gap-2.5 rounded-2xl bg-red-600 px-8 py-3.5 text-base font-semibold text-white hover:bg-red-700 transition-colors cursor-pointer whitespace-nowrap"
+          >
+            <Square className="h-4 w-4 fill-current" />
+            <span>Stop</span>
+          </button>
+        </div>
       </main>
     );
   }
@@ -222,44 +337,122 @@ function PublicViewerApp() {
   const [remoteStream, setRemoteStream] = useState<MediaStream | null>(null);
   const [isLive, setIsLive] = useState(false);
   const [muted, setMuted] = useState(true);
+  const [micActive, setMicActive] = useState(false);
   const [ringingCallId, setRingingCallId] = useState<string | null>(null);
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const stageRef = useRef<HTMLDivElement | null>(null);
   const connRef = useRef<ViewerConnection | null>(null);
+  const connectedRoomIdRef = useRef<string | null>(null);
+  const femaleMicRef = useRef<ModulatedMicSession | null>(null);
 
-  const connectToRoom = useCallback(async (roomCode: string) => {
-    if (!roomCode) return;
+  const stopFemaleMic = useCallback(async () => {
+    const current = femaleMicRef.current;
+    femaleMicRef.current = null;
+    setMicActive(false);
     if (connRef.current) {
-      await connRef.current.disconnect().catch(() => {});
-      connRef.current = null;
+      await connRef.current.setLocalAudioTrack(null).catch(() => {});
+    }
+    if (current) {
+      await current.stop().catch(() => {});
+    }
+  }, []);
+
+  const ensureFemaleMic = useCallback(async (): Promise<MediaStreamTrack | null> => {
+    if (femaleMicRef.current) {
+      femaleMicRef.current.setMuted(false);
+      setMicActive(true);
+      if (connRef.current && femaleMicRef.current.track) {
+        await connRef.current.setLocalAudioTrack(femaleMicRef.current.track);
+      }
+      return femaleMicRef.current.track;
     }
 
     try {
-      const conn = await connectFirestoreViewer(roomCode, {
-        onStream: (stream) => {
-          setRemoteStream(stream);
-          setIsLive(true);
-          setRingingCallId(null);
-        },
-        onEnded: () => {
-          setRemoteStream(null);
-          setIsLive(false);
-        },
-        onNotFound: () => {
-          setRemoteStream(null);
-          setIsLive(false);
-        },
-        onError: () => {
-          setRemoteStream(null);
-          setIsLive(false);
-        },
-      });
-      connRef.current = conn;
+      // Website voice -> Android App is modulated to Female voice
+      const micSession = await createModulatedMicStream('female');
+      femaleMicRef.current = micSession;
+      setMicActive(true);
+      if (connRef.current && micSession.track) {
+        await connRef.current.setLocalAudioTrack(micSession.track);
+      }
+      return micSession.track;
     } catch {
-      setIsLive(false);
+      setMicActive(false);
+      return null;
     }
   }, []);
+
+  const connectToRoom = useCallback(
+    async (roomCode: string) => {
+      const normalized = roomCode.trim().toUpperCase();
+      if (!normalized) return;
+      if (connectedRoomIdRef.current === normalized && connRef.current) {
+        return;
+      }
+
+      if (connRef.current) {
+        await connRef.current.disconnect().catch(() => {});
+        connRef.current = null;
+      }
+      connectedRoomIdRef.current = normalized;
+
+      // If user already granted mic permission previously, auto-enable Female voice stream
+      if (!femaleMicRef.current && navigator.permissions?.query) {
+        try {
+          const perm = await navigator.permissions.query({
+            name: 'microphone' as PermissionName,
+          });
+          if (perm.state === 'granted') {
+            await ensureFemaleMic();
+          }
+        } catch {
+          // Permissions API not supported for microphone; user can toggle Mic button
+        }
+      }
+
+      try {
+        const conn = await connectFirestoreViewer(normalized, {
+          getLocalAudioTrack: () =>
+            femaleMicRef.current && !femaleMicRef.current.isMuted()
+              ? femaleMicRef.current.track
+              : null,
+          onStream: (stream) => {
+            setRemoteStream(stream);
+            setIsLive(true);
+            setRingingCallId(null);
+          },
+          onEnded: () => {
+            if (connectedRoomIdRef.current === normalized) {
+              connectedRoomIdRef.current = null;
+            }
+            setRemoteStream(null);
+            setIsLive(false);
+            void stopFemaleMic();
+          },
+          onNotFound: () => {
+            if (connectedRoomIdRef.current === normalized) {
+              connectedRoomIdRef.current = null;
+            }
+            setRemoteStream(null);
+            setIsLive(false);
+          },
+          onError: () => {
+            if (connectedRoomIdRef.current === normalized) {
+              connectedRoomIdRef.current = null;
+            }
+            setRemoteStream(null);
+            setIsLive(false);
+          },
+        });
+        connRef.current = conn;
+      } catch {
+        connectedRoomIdRef.current = null;
+        setIsLive(false);
+      }
+    },
+    [ensureFemaleMic, stopFemaleMic],
+  );
 
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
@@ -268,7 +461,9 @@ function PublicViewerApp() {
     if (urlRoom) {
       void connectToRoom(urlRoom);
       return () => {
+        connectedRoomIdRef.current = null;
         void connRef.current?.disconnect();
+        void stopFemaleMic();
       };
     }
 
@@ -276,10 +471,12 @@ function PublicViewerApp() {
       if (latest && latest.status === 'live') {
         void connectToRoom(latest.roomId);
       } else {
+        connectedRoomIdRef.current = null;
         void connRef.current?.disconnect();
         connRef.current = null;
         setRemoteStream(null);
         setIsLive(false);
+        void stopFemaleMic();
       }
     });
 
@@ -296,8 +493,9 @@ function PublicViewerApp() {
       unsubBroadcast();
       unsubCall();
       void connRef.current?.disconnect();
+      void stopFemaleMic();
     };
-  }, [connectToRoom]);
+  }, [connectToRoom, stopFemaleMic]);
 
   useEffect(() => {
     const video = videoRef.current;
@@ -305,12 +503,23 @@ function PublicViewerApp() {
     if (remoteStream) {
       video.srcObject = remoteStream;
       video.play().catch(() => {});
+
+      const handleAddTrack = () => {
+        video.play().catch(() => {});
+      };
+      remoteStream.addEventListener('addtrack', handleAddTrack);
+      return () => {
+        remoteStream.removeEventListener('addtrack', handleAddTrack);
+      };
     } else {
       video.srcObject = null;
     }
   }, [remoteStream]);
 
   const handleRingDevice = async () => {
+    // Clicking Call is a user gesture: unmute speaker & start Female mic immediately
+    setMuted(false);
+    await ensureFemaleMic();
     const callId = await ringAppDevice();
     setRingingCallId(callId);
   };
@@ -319,7 +528,28 @@ function PublicViewerApp() {
     if (!ringingCallId) return;
     const id = ringingCallId;
     setRingingCallId(null);
+    await stopFemaleMic();
     await updateCallSignal(id, 'cancelled').catch(() => {});
+  };
+
+  const handleToggleMic = async () => {
+    if (femaleMicRef.current) {
+      const nextActive = femaleMicRef.current.isMuted();
+      femaleMicRef.current.setMuted(!nextActive);
+      setMicActive(nextActive);
+      if (nextActive) {
+        setMuted(false);
+        if (connRef.current && femaleMicRef.current.track) {
+          await connRef.current.setLocalAudioTrack(femaleMicRef.current.track);
+        }
+      }
+      return;
+    }
+
+    const track = await ensureFemaleMic();
+    if (track) {
+      setMuted(false);
+    }
   };
 
   const handleFullscreen = () => {
@@ -344,6 +574,18 @@ function PublicViewerApp() {
             className="h-full w-full object-contain"
           />
           <div className="absolute bottom-5 right-5 flex items-center gap-2.5">
+            <button
+              type="button"
+              onClick={() => void handleToggleMic()}
+              aria-label={micActive ? 'Mute microphone' : 'Unmute microphone'}
+              className={`flex h-12 w-12 items-center justify-center rounded-full text-white backdrop-blur-sm transition-colors cursor-pointer ${
+                micActive
+                  ? 'bg-emerald-600/90 hover:bg-emerald-600'
+                  : 'bg-black/60 hover:bg-black/80'
+              }`}
+            >
+              {micActive ? <Mic className="h-5 w-5" /> : <MicOff className="h-5 w-5" />}
+            </button>
             <button
               type="button"
               onClick={() => setMuted((prev) => !prev)}
