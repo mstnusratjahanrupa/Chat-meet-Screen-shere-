@@ -11764,36 +11764,6 @@ var Mic = createLucideIcon("mic", [
 * This source code is licensed under the ISC license.
 * See the LICENSE file in the root directory of this source tree.
 */
-var Monitor = createLucideIcon("monitor", [
-	["rect", {
-		width: "20",
-		height: "14",
-		x: "2",
-		y: "3",
-		rx: "2",
-		key: "48i651"
-	}],
-	["line", {
-		x1: "8",
-		x2: "16",
-		y1: "21",
-		y2: "21",
-		key: "1svkeh"
-	}],
-	["line", {
-		x1: "12",
-		x2: "12",
-		y1: "17",
-		y2: "21",
-		key: "vw1qmm"
-	}]
-]);
-/**
-* @license lucide-react v0.546.0 - ISC
-*
-* This source code is licensed under the ISC license.
-* See the LICENSE file in the root directory of this source tree.
-*/
 var PhoneCall = createLucideIcon("phone-call", [
 	["path", {
 		d: "M13 2a9 9 0 0 1 9 9",
@@ -11844,13 +11814,16 @@ var Phone = createLucideIcon("phone", [["path", {
 * This source code is licensed under the ISC license.
 * See the LICENSE file in the root directory of this source tree.
 */
-var Square = createLucideIcon("square", [["rect", {
-	width: "18",
-	height: "18",
-	x: "3",
-	y: "3",
+var Video = createLucideIcon("video", [["path", {
+	d: "m16 13 5.223 3.482a.5.5 0 0 0 .777-.416V7.87a.5.5 0 0 0-.752-.432L16 10.5",
+	key: "ftymec"
+}], ["rect", {
+	x: "2",
+	y: "6",
+	width: "14",
+	height: "12",
 	rx: "2",
-	key: "afitv7"
+	key: "158x01"
 }]]);
 /**
 * @license lucide-react v0.546.0 - ISC
@@ -11898,6 +11871,8 @@ var VolumeX = createLucideIcon("volume-x", [
 		key: "5ykzw1"
 	}]
 ]);
+// src/assets/images/profile_avatar_1796412221580.jpg
+var profile_avatar_1796412221580_default = "/assets/profile_avatar_1796412221580-kjei3p0q.jpg";
 // node_modules/@capacitor/core/dist/index.js
 /*! Capacitor: https://capacitorjs.com/ - MIT License */
 var ExceptionCode;
@@ -12348,8 +12323,52 @@ var CapacitorHttpPluginWeb = class extends WebPlugin {
 registerPlugin("CapacitorHttp", { web: () => new CapacitorHttpPluginWeb() });
 // src/lib/capacitorScreenBridge.ts
 var ScreenShare = registerPlugin("ScreenShare");
+var DEVICE_STORAGE_KEY = "chatmeet_device_id";
+var DEVICE_ALPHABET = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
+function generateFallbackDeviceId() {
+	const bytes = /* @__PURE__ */ new Uint8Array(8);
+	crypto.getRandomValues(bytes);
+	let suffix = "";
+	for (let i = 0; i < 8; i++) suffix += DEVICE_ALPHABET[bytes[i] % 32];
+	return `CM-${suffix}`;
+}
 function isNativeAndroidCapacitor() {
 	return Capacitor.isNativePlatform() && Capacitor.getPlatform() === "android";
+}
+async function getOrCreateAppDeviceId() {
+	if (isNativeAndroidCapacitor()) try {
+		const res = await ScreenShare.getOrCreateDeviceId();
+		if (res?.deviceId) {
+			try {
+				localStorage.setItem(DEVICE_STORAGE_KEY, res.deviceId);
+			} catch {}
+			return res.deviceId;
+		}
+	} catch {}
+	try {
+		const existing = localStorage.getItem(DEVICE_STORAGE_KEY);
+		if (existing && /^[a-zA-Z0-9_-]{8,64}$/.test(existing)) return existing;
+		const created = generateFallbackDeviceId();
+		localStorage.setItem(DEVICE_STORAGE_KEY, created);
+		return created;
+	} catch {
+		return generateFallbackDeviceId();
+	}
+}
+async function consumePendingNativeCallAction() {
+	if (!isNativeAndroidCapacitor()) return {};
+	try {
+		return await ScreenShare.consumePendingCallAction();
+	} catch {
+		return {};
+	}
+}
+async function subscribeNativeCallAction(onAction) {
+	if (!isNativeAndroidCapacitor()) return async () => {};
+	const handle = await ScreenShare.addListener("nativeCallAction", onAction);
+	return async () => {
+		await handle.remove().catch(() => {});
+	};
 }
 async function ensureNativeAudioPermission() {
 	if (!isNativeAndroidCapacitor()) return true;
@@ -49603,64 +49622,90 @@ async function connectFirestoreViewer(roomCode, callbacks) {
 		}
 	};
 }
-function subscribeLatestBroadcast(onUpdate, onError) {
-	return onSnapshot(doc(db, "active_broadcast", "latest"), (snap) => {
+async function registerDeviceProfile(deviceId, name) {
+	const path = `devices/${deviceId}`;
+	const ref = doc(db, "devices", deviceId);
+	try {
+		if (!(await getDoc(ref)).exists()) await setDoc(ref, {
+			deviceId,
+			name: name.slice(0, 80),
+			scope: "chatmeet",
+			callState: "idle",
+			activeRoomId: "",
+			callId: "",
+			createdAt: serverTimestamp(),
+			updatedAt: serverTimestamp()
+		});
+		else await updateDoc(ref, {
+			name: name.slice(0, 80),
+			updatedAt: serverTimestamp()
+		});
+	} catch (err) {
+		handleFirestoreError(err, OperationType.WRITE, path);
+	}
+}
+async function updateDeviceCallState(deviceId, patch) {
+	const path = `devices/${deviceId}`;
+	const ref = doc(db, "devices", deviceId);
+	const payload = {
+		callState: patch.callState,
+		updatedAt: serverTimestamp()
+	};
+	if (patch.activeRoomId !== void 0) payload.activeRoomId = patch.activeRoomId;
+	if (patch.callId !== void 0) payload.callId = patch.callId;
+	if (patch.name !== void 0) payload.name = patch.name.slice(0, 80);
+	try {
+		await updateDoc(ref, payload);
+	} catch (err) {
+		handleFirestoreError(err, OperationType.UPDATE, path);
+	}
+}
+function subscribeDeviceProfile(deviceId, onUpdate, onError) {
+	const path = `devices/${deviceId}`;
+	return onSnapshot(doc(db, "devices", deviceId), (snap) => {
 		if (!snap.exists()) {
 			onUpdate(null);
 			return;
 		}
-		const data = snap.data();
-		if (data.roomId && data.status) onUpdate({
-			roomId: data.roomId,
-			status: data.status
+		const d = snap.data();
+		onUpdate({
+			deviceId: d.deviceId || deviceId,
+			name: d.name || "Israt Jahan",
+			scope: d.scope || "chatmeet",
+			callState: d.callState || "idle",
+			activeRoomId: d.activeRoomId || "",
+			callId: d.callId || "",
+			updatedAtMs: d.updatedAt?.toMillis?.() ?? 0
 		});
-		else onUpdate(null);
 	}, (err) => {
 		onError?.(err);
-		handleFirestoreError(err, OperationType.GET, "active_broadcast/latest");
+		handleFirestoreError(err, OperationType.GET, path);
 	});
 }
-async function ringAppDevice() {
-	const callId = generatePeerId();
-	const callRef = doc(db, "call_signals", "latest");
-	try {
-		await setDoc(callRef, {
-			callId,
-			status: "ringing",
-			updatedAt: serverTimestamp()
+function subscribeAllDevices(onUpdate, onError) {
+	return onSnapshot(query(collection(db, "devices"), where("scope", "==", "chatmeet")), (snap) => {
+		const list = snap.docs.map((docSnap) => {
+			const d = docSnap.data();
+			return {
+				deviceId: d.deviceId || docSnap.id,
+				name: d.name || "Israt Jahan",
+				scope: d.scope || "chatmeet",
+				callState: d.callState || "idle",
+				activeRoomId: d.activeRoomId || "",
+				callId: d.callId || "",
+				updatedAtMs: d.updatedAt?.toMillis?.() ?? 0
+			};
 		});
-	} catch (err) {
-		handleFirestoreError(err, OperationType.WRITE, "call_signals/latest");
-	}
-	return callId;
-}
-async function updateCallSignal(callId, status) {
-	const callRef = doc(db, "call_signals", "latest");
-	try {
-		await setDoc(callRef, {
-			callId,
-			status,
-			updatedAt: serverTimestamp()
+		list.sort((a, b) => {
+			const rank = (s) => s === "calling_web" ? 0 : s === "live" ? 1 : s === "ringing_device" ? 2 : 3;
+			const rDiff = rank(a.callState) - rank(b.callState);
+			if (rDiff !== 0) return rDiff;
+			return b.updatedAtMs - a.updatedAtMs;
 		});
-	} catch (err) {
-		handleFirestoreError(err, OperationType.WRITE, "call_signals/latest");
-	}
-}
-function subscribeCallSignal(onUpdate, onError) {
-	return onSnapshot(doc(db, "call_signals", "latest"), (snap) => {
-		if (!snap.exists()) {
-			onUpdate(null);
-			return;
-		}
-		const data = snap.data();
-		if (data.callId && data.status) onUpdate({
-			callId: data.callId,
-			status: data.status
-		});
-		else onUpdate(null);
+		onUpdate(list);
 	}, (err) => {
 		onError?.(err);
-		handleFirestoreError(err, OperationType.GET, "call_signals/latest");
+		handleFirestoreError(err, OperationType.LIST, "devices");
 	});
 }
 // src/lib/voiceChanger.ts
@@ -49865,6 +49910,7 @@ var require_jsx_runtime = /* @__PURE__ */ __commonJSMin(((exports, module) => {
 }));
 // src/App.tsx
 var import_jsx_runtime = require_jsx_runtime();
+var PROFILE_NAME = "Israt Jahan";
 function RemoteAudioPlayer({ stream }) {
 	const audioRef = (0, import_react.useRef)(null);
 	(0, import_react.useEffect)(() => {
@@ -49889,22 +49935,41 @@ function RemoteAudioPlayer({ stream }) {
 		className: "hidden"
 	});
 }
+function ProfileAvatar({ className = "h-24 w-24" }) {
+	return /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+		className: `${className} overflow-hidden rounded-full border-4 border-white bg-white shadow-md shrink-0`,
+		children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)("img", {
+			src: "./my-logo.jpg",
+			alt: PROFILE_NAME,
+			onError: (e) => {
+				if (e.currentTarget.dataset.fallbackApplied) return;
+				e.currentTarget.dataset.fallbackApplied = "1";
+				e.currentTarget.src = profile_avatar_1796412221580_default;
+			},
+			className: "h-full w-full object-cover"
+		})
+	});
+}
 function AndroidPresenterApp() {
+	const [deviceId, setDeviceId] = (0, import_react.useState)("");
 	const [stream, setStream] = (0, import_react.useState)(null);
+	const [callPhase, setCallPhase] = (0, import_react.useState)("idle");
 	const [micMuted, setMicMuted] = (0, import_react.useState)(false);
 	const [hasMic, setHasMic] = (0, import_react.useState)(false);
+	const [videoFallback, setVideoFallback] = (0, import_react.useState)(false);
 	const [remoteAudioStreams, setRemoteAudioStreams] = (0, import_react.useState)({});
 	const [incomingCall, setIncomingCall] = (0, import_react.useState)(null);
-	const videoRef = (0, import_react.useRef)(null);
+	const callVideoRef = (0, import_react.useRef)(null);
 	const sessionRef = (0, import_react.useRef)(null);
 	const nativeCaptureRef = (0, import_react.useRef)(null);
 	const activeStreamRef = (0, import_react.useRef)(null);
 	const micSessionRef = (0, import_react.useRef)(null);
+	const deviceIdRef = (0, import_react.useRef)("");
 	const stopRingtoneFeedback = (0, import_react.useCallback)(() => {
 		stopNativeRingtone();
 		if (typeof navigator !== "undefined" && typeof navigator.vibrate === "function") navigator.vibrate(0);
 	}, []);
-	const stopSharing = (0, import_react.useCallback)(async () => {
+	const stopSharing = (0, import_react.useCallback)(async (nextDeviceState = "idle") => {
 		stopRingtoneFeedback();
 		const activeMic = micSessionRef.current;
 		micSessionRef.current = null;
@@ -49919,17 +49984,28 @@ function AndroidPresenterApp() {
 			for (const track of activeStreamRef.current.getTracks()) track.stop();
 			activeStreamRef.current = null;
 		}
+		const currentId = deviceIdRef.current;
+		if (currentId) await updateDeviceCallState(currentId, {
+			callState: nextDeviceState,
+			activeRoomId: "",
+			callId: ""
+		}).catch(() => {});
 		setRemoteAudioStreams({});
 		setHasMic(false);
 		setMicMuted(false);
+		setCallPhase("idle");
 		setStream(null);
 	}, [stopRingtoneFeedback]);
-	const handleShareScreen = (0, import_react.useCallback)(async () => {
+	const startCallAndShareScreen = (0, import_react.useCallback)(async (mode, existingCallId) => {
 		stopRingtoneFeedback();
+		if (activeStreamRef.current) return;
+		const currentId = deviceIdRef.current || await getOrCreateAppDeviceId();
+		deviceIdRef.current = currentId;
+		setDeviceId(currentId);
 		try {
 			await ensureNativeAudioPermission();
 			const nativeSession = await startCapacitorScreenCapture(() => {
-				stopSharing();
+				stopSharing("idle");
 			});
 			nativeCaptureRef.current = nativeSession;
 			let maleMicSession = null;
@@ -49946,8 +50022,10 @@ function AndroidPresenterApp() {
 			activeStreamRef.current = combinedStream;
 			const [videoTrack] = combinedStream.getVideoTracks();
 			if (videoTrack) videoTrack.addEventListener("ended", () => {
-				stopSharing();
+				stopSharing("idle");
 			});
+			setVideoFallback(false);
+			setCallPhase(mode);
 			setStream(combinedStream);
 			const session = await startFirestoreBroadcast(combinedStream, {
 				onRemoteAudioStream: (viewerId, viewerAudioStream) => {
@@ -49966,10 +50044,101 @@ function AndroidPresenterApp() {
 				}
 			});
 			sessionRef.current = session;
+			await updateDeviceCallState(currentId, {
+				callState: mode,
+				activeRoomId: session.roomCode,
+				callId: existingCallId || generatePeerId(),
+				name: PROFILE_NAME
+			});
 		} catch {
-			await stopSharing();
+			await stopSharing("idle");
 		}
 	}, [stopRingtoneFeedback, stopSharing]);
+	const handleAcceptIncomingCall = (0, import_react.useCallback)(async (callIdOverride) => {
+		const targetCallId = callIdOverride ?? incomingCall?.callId ?? generatePeerId();
+		setIncomingCall(null);
+		stopRingtoneFeedback();
+		await startCallAndShareScreen("live", targetCallId);
+	}, [
+		incomingCall,
+		startCallAndShareScreen,
+		stopRingtoneFeedback
+	]);
+	const handleDeclineIncomingCall = (0, import_react.useCallback)(async () => {
+		setIncomingCall(null);
+		stopRingtoneFeedback();
+		const currentId = deviceIdRef.current;
+		if (currentId) await updateDeviceCallState(currentId, {
+			callState: "declined",
+			activeRoomId: "",
+			callId: ""
+		}).catch(() => {});
+	}, [stopRingtoneFeedback]);
+	(0, import_react.useEffect)(() => {
+		let active = true;
+		let unsubProfile = null;
+		let unsubNativeAction = null;
+		const init = async () => {
+			const id = await getOrCreateAppDeviceId();
+			if (!active) return;
+			deviceIdRef.current = id;
+			setDeviceId(id);
+			await ensureNativeAudioPermission().catch(() => {});
+			await registerDeviceProfile(id, PROFILE_NAME).catch(() => {});
+			const pending = await consumePendingNativeCallAction();
+			if (!active) return;
+			if (pending.action === "accept") handleAcceptIncomingCall(pending.callId || void 0);
+			unsubNativeAction = await subscribeNativeCallAction((data) => {
+				if (!active) return;
+				if (data.action === "accept") handleAcceptIncomingCall(data.callId || void 0);
+			});
+			unsubProfile = subscribeDeviceProfile(id, (profile) => {
+				if (!active || !profile) return;
+				if (profile.callState === "ringing_device" && !activeStreamRef.current) {
+					setIncomingCall({
+						callId: profile.callId || "ring",
+						name: profile.name
+					});
+					startNativeRingtone();
+					if (typeof navigator !== "undefined" && typeof navigator.vibrate === "function") navigator.vibrate([
+						450,
+						250,
+						450,
+						250,
+						450
+					]);
+				} else {
+					setIncomingCall(null);
+					stopRingtoneFeedback();
+					if (profile.callState === "live" && activeStreamRef.current) setCallPhase("live");
+					else if ((profile.callState === "declined" || profile.callState === "cancelled" || profile.callState === "idle") && activeStreamRef.current) stopSharing("idle");
+				}
+			});
+		};
+		init();
+		return () => {
+			active = false;
+			unsubProfile?.();
+			if (unsubNativeAction) unsubNativeAction();
+			stopRingtoneFeedback();
+		};
+	}, [
+		handleAcceptIncomingCall,
+		stopRingtoneFeedback,
+		stopSharing
+	]);
+	(0, import_react.useEffect)(() => {
+		const vid = callVideoRef.current;
+		if (!vid || !stream) return;
+		vid.muted = true;
+		vid.volume = 0;
+		vid.play().catch(() => {});
+	}, [stream, videoFallback]);
+	(0, import_react.useEffect)(() => {
+		return () => {
+			stopSharing("idle");
+		};
+	}, [stopSharing]);
 	const toggleMic = (0, import_react.useCallback)(async () => {
 		if (micSessionRef.current) {
 			const nextMuted = !micSessionRef.current.isMuted();
@@ -49988,83 +50157,55 @@ function AndroidPresenterApp() {
 			setHasMic(false);
 		}
 	}, []);
-	(0, import_react.useEffect)(() => {
-		const unsub = subscribeCallSignal((signal) => {
-			if (signal && signal.status === "ringing" && !activeStreamRef.current) {
-				setIncomingCall(signal);
-				startNativeRingtone();
-				if (typeof navigator !== "undefined" && typeof navigator.vibrate === "function") navigator.vibrate([
-					400,
-					250,
-					400,
-					250,
-					400
-				]);
-			} else {
-				setIncomingCall(null);
-				stopRingtoneFeedback();
-			}
-		});
-		return () => {
-			unsub();
-			stopRingtoneFeedback();
-		};
-	}, [stopRingtoneFeedback]);
-	(0, import_react.useEffect)(() => {
-		const video = videoRef.current;
-		if (!video) return;
-		if (stream) {
-			video.srcObject = stream;
-			video.play().catch(() => {});
-		} else video.srcObject = null;
-	}, [stream]);
-	(0, import_react.useEffect)(() => {
-		return () => {
-			stopSharing();
-		};
-	}, [stopSharing]);
-	const handleAcceptCall = async () => {
-		const call = incomingCall;
-		setIncomingCall(null);
-		stopRingtoneFeedback();
-		if (call) await updateCallSignal(call.callId, "accepted").catch(() => {});
-		await handleShareScreen();
-	};
-	const handleDeclineCall = async () => {
-		const call = incomingCall;
-		setIncomingCall(null);
-		stopRingtoneFeedback();
-		if (call) await updateCallSignal(call.callId, "declined").catch(() => {});
-	};
 	if (stream) {
 		const activeRemoteEntries = Object.entries(remoteAudioStreams);
 		return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("main", {
-			className: "min-h-[100dvh] bg-[#F7F8FA] flex flex-col items-center justify-center p-4 gap-5",
+			className: "relative h-[100dvh] w-full overflow-hidden bg-[#0B1120] text-white",
 			children: [
 				activeRemoteEntries.map(([viewerId, remoteAudio]) => /* @__PURE__ */ (0, import_jsx_runtime.jsx)(RemoteAudioPlayer, { stream: remoteAudio }, viewerId)),
+				!videoFallback ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)("video", {
+					ref: callVideoRef,
+					src: "./my-video.mp4",
+					autoPlay: true,
+					loop: true,
+					muted: true,
+					playsInline: true,
+					onError: () => setVideoFallback(true),
+					className: "h-full w-full object-cover"
+				}) : /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+					className: "flex h-full w-full flex-col items-center justify-center gap-4 bg-[#0B1120] p-6",
+					children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(ProfileAvatar, { className: "h-28 w-28" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
+						className: "text-xl font-bold tracking-tight",
+						children: PROFILE_NAME
+					})]
+				}),
 				/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
-					className: "w-full max-w-md aspect-[9/16] max-h-[75dvh] overflow-hidden rounded-2xl border border-slate-200 bg-[#0B1120]",
-					children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)("video", {
-						ref: videoRef,
-						autoPlay: true,
-						playsInline: true,
-						muted: true,
-						className: "h-full w-full object-contain"
+					className: "pointer-events-none absolute inset-x-0 top-0 flex items-center justify-between bg-gradient-to-b from-black/70 to-transparent px-5 pt-6 pb-10",
+					children: /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+						className: "flex items-center gap-3",
+						children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(ProfileAvatar, { className: "h-11 w-11 border-2" }), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
+							className: "text-base font-semibold leading-tight",
+							children: PROFILE_NAME
+						}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
+							className: "text-xs font-mono text-white/75",
+							children: callPhase === "calling_web" ? "Calling..." : deviceId
+						})] })]
 					})
 				}),
 				/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-					className: "flex items-center gap-3",
+					className: "absolute inset-x-0 bottom-8 flex items-center justify-center gap-5",
 					children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
 						type: "button",
 						onClick: () => void toggleMic(),
 						"aria-label": !hasMic || micMuted ? "Unmute mic" : "Mute mic",
-						className: `flex h-[54px] w-[54px] items-center justify-center rounded-2xl border transition-colors cursor-pointer ${!hasMic || micMuted ? "border-slate-300 bg-white text-slate-600 hover:bg-slate-100" : "border-blue-600 bg-blue-600 text-white hover:bg-blue-700"}`,
-						children: !hasMic || micMuted ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)(MicOff, { className: "h-5 w-5" }) : /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Mic, { className: "h-5 w-5" })
-					}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
+						className: `flex h-14 w-14 items-center justify-center rounded-full backdrop-blur-md transition-colors cursor-pointer ${!hasMic || micMuted ? "bg-white/20 text-white hover:bg-white/30" : "bg-blue-600 text-white hover:bg-blue-700"}`,
+						children: !hasMic || micMuted ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)(MicOff, { className: "h-6 w-6" }) : /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Mic, { className: "h-6 w-6" })
+					}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
 						type: "button",
-						onClick: () => void stopSharing(),
-						className: "inline-flex min-h-[54px] items-center gap-2.5 rounded-2xl bg-red-600 px-8 py-3.5 text-base font-semibold text-white hover:bg-red-700 transition-colors cursor-pointer whitespace-nowrap",
-						children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Square, { className: "h-4 w-4 fill-current" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Stop" })]
+						onClick: () => void stopSharing("idle"),
+						"aria-label": "End Call",
+						className: "flex h-16 w-16 items-center justify-center rounded-full bg-red-600 text-white shadow-lg hover:bg-red-700 active:scale-95 transition-all cursor-pointer",
+						children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(PhoneOff, { className: "h-7 w-7" })
 					})]
 				})
 			]
@@ -50074,50 +50215,76 @@ function AndroidPresenterApp() {
 		className: "min-h-[100dvh] bg-[#0B1120] text-white flex flex-col items-center justify-center p-6 gap-10",
 		children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
 			className: "flex flex-col items-center gap-4",
-			children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
-				className: "flex h-20 w-20 items-center justify-center rounded-full bg-emerald-600/20 text-emerald-400",
-				children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(PhoneCall, { className: "h-9 w-9" })
-			}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
-				className: "text-lg font-semibold tracking-tight",
-				children: "Incoming Call"
+			children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(ProfileAvatar, { className: "h-24 w-24" }), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+				className: "text-center",
+				children: [
+					/* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
+						className: "text-xl font-bold tracking-tight",
+						children: incomingCall.name
+					}),
+					/* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
+						className: "mt-1 text-sm text-emerald-400 font-medium",
+						children: "Incoming Video Call"
+					}),
+					deviceId && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
+						className: "mt-1 text-xs font-mono text-white/60",
+						children: deviceId
+					})
+				]
 			})]
 		}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-			className: "flex items-center gap-6",
+			className: "flex items-center gap-8",
 			children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
 				type: "button",
-				onClick: () => void handleDeclineCall(),
+				onClick: () => void handleDeclineIncomingCall(),
 				"aria-label": "Decline",
 				className: "flex h-16 w-16 items-center justify-center rounded-full bg-red-600 text-white hover:bg-red-700 transition-colors cursor-pointer",
 				children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(PhoneOff, { className: "h-7 w-7" })
 			}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
 				type: "button",
-				onClick: () => void handleAcceptCall(),
+				onClick: () => void handleAcceptIncomingCall(),
 				"aria-label": "Receive",
 				className: "flex h-16 w-16 items-center justify-center rounded-full bg-emerald-600 text-white hover:bg-emerald-700 transition-colors cursor-pointer",
 				children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Phone, { className: "h-7 w-7" })
 			})]
 		})]
 	});
-	return /* @__PURE__ */ (0, import_jsx_runtime.jsx)("main", {
-		className: "min-h-[100dvh] bg-[#F7F8FA] flex items-center justify-center p-6",
-		children: /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
+	return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("main", {
+		className: "min-h-[100dvh] bg-[#F7F8FA] flex flex-col items-center justify-center p-6 gap-6",
+		children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+			className: "flex flex-col items-center gap-3",
+			children: [
+				/* @__PURE__ */ (0, import_jsx_runtime.jsx)(ProfileAvatar, { className: "h-24 w-24" }),
+				/* @__PURE__ */ (0, import_jsx_runtime.jsx)("h1", {
+					className: "text-xl font-bold tracking-tight text-slate-900",
+					children: PROFILE_NAME
+				}),
+				deviceId && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
+					className: "text-xs font-mono font-medium text-slate-500",
+					children: deviceId
+				})
+			]
+		}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
 			type: "button",
-			onClick: () => void handleShareScreen(),
+			onClick: () => void startCallAndShareScreen("calling_web"),
 			className: "inline-flex min-h-[56px] items-center gap-3 rounded-2xl bg-blue-600 px-8 py-4 text-base font-semibold text-white shadow-sm hover:bg-blue-700 active:scale-[0.99] transition-all cursor-pointer whitespace-nowrap",
-			children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Monitor, { className: "h-5 w-5" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Share Screen" })]
-		})
+			children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Video, { className: "h-5 w-5" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Video call" })]
+		})]
 	});
 }
 function PublicViewerApp() {
+	const [devices, setDevices] = (0, import_react.useState)([]);
 	const [remoteStream, setRemoteStream] = (0, import_react.useState)(null);
 	const [isLive, setIsLive] = (0, import_react.useState)(false);
 	const [muted, setMuted] = (0, import_react.useState)(true);
 	const [micActive, setMicActive] = (0, import_react.useState)(false);
-	const [ringingCallId, setRingingCallId] = (0, import_react.useState)(null);
+	const [activeDevice, setActiveDevice] = (0, import_react.useState)(null);
 	const videoRef = (0, import_react.useRef)(null);
 	const stageRef = (0, import_react.useRef)(null);
 	const connRef = (0, import_react.useRef)(null);
 	const connectedRoomIdRef = (0, import_react.useRef)(null);
+	const callingDeviceIdRef = (0, import_react.useRef)(null);
+	const activeDeviceIdRef = (0, import_react.useRef)(null);
 	const femaleMicRef = (0, import_react.useRef)(null);
 	const stopFemaleMic = (0, import_react.useCallback)(async () => {
 		const current = femaleMicRef.current;
@@ -50144,7 +50311,18 @@ function PublicViewerApp() {
 			return null;
 		}
 	}, []);
-	const connectToRoom = (0, import_react.useCallback)(async (roomCode) => {
+	const disconnectViewer = (0, import_react.useCallback)(async () => {
+		connectedRoomIdRef.current = null;
+		activeDeviceIdRef.current = null;
+		setActiveDevice(null);
+		setRemoteStream(null);
+		setIsLive(false);
+		const conn = connRef.current;
+		connRef.current = null;
+		if (conn) await conn.disconnect().catch(() => {});
+		await stopFemaleMic();
+	}, [stopFemaleMic]);
+	const connectToRoom = (0, import_react.useCallback)(async (roomCode, device) => {
 		const normalized = roomCode.trim().toUpperCase();
 		if (!normalized) return;
 		if (connectedRoomIdRef.current === normalized && connRef.current) return;
@@ -50153,6 +50331,8 @@ function PublicViewerApp() {
 			connRef.current = null;
 		}
 		connectedRoomIdRef.current = normalized;
+		activeDeviceIdRef.current = device?.deviceId ?? null;
+		setActiveDevice(device ?? null);
 		if (!femaleMicRef.current && navigator.permissions?.query) try {
 			if ((await navigator.permissions.query({ name: "microphone" })).state === "granted") await ensureFemaleMic();
 		} catch {}
@@ -50162,23 +50342,16 @@ function PublicViewerApp() {
 				onStream: (stream) => {
 					setRemoteStream(stream);
 					setIsLive(true);
-					setRingingCallId(null);
+					callingDeviceIdRef.current = null;
 				},
 				onEnded: () => {
-					if (connectedRoomIdRef.current === normalized) connectedRoomIdRef.current = null;
-					setRemoteStream(null);
-					setIsLive(false);
-					stopFemaleMic();
+					if (connectedRoomIdRef.current === normalized) disconnectViewer();
 				},
 				onNotFound: () => {
-					if (connectedRoomIdRef.current === normalized) connectedRoomIdRef.current = null;
-					setRemoteStream(null);
-					setIsLive(false);
+					if (connectedRoomIdRef.current === normalized) disconnectViewer();
 				},
 				onError: () => {
-					if (connectedRoomIdRef.current === normalized) connectedRoomIdRef.current = null;
-					setRemoteStream(null);
-					setIsLive(false);
+					if (connectedRoomIdRef.current === normalized) disconnectViewer();
 				}
 			});
 			connRef.current = conn;
@@ -50186,40 +50359,44 @@ function PublicViewerApp() {
 			connectedRoomIdRef.current = null;
 			setIsLive(false);
 		}
-	}, [ensureFemaleMic, stopFemaleMic]);
+	}, [disconnectViewer, ensureFemaleMic]);
 	(0, import_react.useEffect)(() => {
 		const urlRoom = new URLSearchParams(window.location.search).get("room")?.trim().toUpperCase().slice(0, 6);
 		if (urlRoom) {
 			connectToRoom(urlRoom);
 			return () => {
-				connectedRoomIdRef.current = null;
-				connRef.current?.disconnect();
-				stopFemaleMic();
+				disconnectViewer();
 			};
 		}
-		const unsubBroadcast = subscribeLatestBroadcast((latest) => {
-			if (latest && latest.status === "live") connectToRoom(latest.roomId);
-			else {
-				connectedRoomIdRef.current = null;
-				connRef.current?.disconnect();
-				connRef.current = null;
-				setRemoteStream(null);
-				setIsLive(false);
-				stopFemaleMic();
+		const unsubDevices = subscribeAllDevices((list) => {
+			setDevices(list);
+			const callingId = callingDeviceIdRef.current;
+			if (callingId) {
+				const target = list.find((d) => d.deviceId === callingId);
+				if (target && target.callState === "live" && target.activeRoomId) {
+					connectToRoom(target.activeRoomId, target);
+					return;
+				}
+				if (target && (target.callState === "declined" || target.callState === "idle")) {
+					callingDeviceIdRef.current = null;
+					stopFemaleMic();
+				}
+			}
+			const currentActiveId = activeDeviceIdRef.current;
+			if (currentActiveId) {
+				const currentDev = list.find((d) => d.deviceId === currentActiveId);
+				if (!currentDev || currentDev.callState === "idle" || currentDev.callState === "declined" || currentDev.callState === "cancelled" || !currentDev.activeRoomId) disconnectViewer();
 			}
 		});
-		const unsubCall = subscribeCallSignal((signal) => {
-			if (!signal) return;
-			if (signal.status === "ringing") setRingingCallId(signal.callId);
-			else setRingingCallId(null);
-		});
 		return () => {
-			unsubBroadcast();
-			unsubCall();
-			connRef.current?.disconnect();
-			stopFemaleMic();
+			unsubDevices();
+			disconnectViewer();
 		};
-	}, [connectToRoom, stopFemaleMic]);
+	}, [
+		connectToRoom,
+		disconnectViewer,
+		stopFemaleMic
+	]);
 	(0, import_react.useEffect)(() => {
 		const video = videoRef.current;
 		if (!video) return;
@@ -50235,18 +50412,51 @@ function PublicViewerApp() {
 			};
 		} else video.srcObject = null;
 	}, [remoteStream]);
-	const handleRingDevice = async () => {
+	const handleCallDevice = async (device) => {
+		callingDeviceIdRef.current = device.deviceId;
 		setMuted(false);
 		await ensureFemaleMic();
-		const callId = await ringAppDevice();
-		setRingingCallId(callId);
+		await updateDeviceCallState(device.deviceId, {
+			callState: "ringing_device",
+			activeRoomId: "",
+			callId: generatePeerId()
+		}).catch(() => {});
 	};
-	const handleCancelCall = async () => {
-		if (!ringingCallId) return;
-		const id = ringingCallId;
-		setRingingCallId(null);
+	const handleCancelRing = async (device) => {
+		callingDeviceIdRef.current = null;
 		await stopFemaleMic();
-		await updateCallSignal(id, "cancelled").catch(() => {});
+		await updateDeviceCallState(device.deviceId, {
+			callState: "cancelled",
+			activeRoomId: "",
+			callId: ""
+		}).catch(() => {});
+	};
+	const handleAcceptDeviceCall = async (device) => {
+		if (!device.activeRoomId) return;
+		setMuted(false);
+		await ensureFemaleMic();
+		await updateDeviceCallState(device.deviceId, {
+			callState: "live",
+			activeRoomId: device.activeRoomId,
+			callId: device.callId || generatePeerId()
+		}).catch(() => {});
+		await connectToRoom(device.activeRoomId, device);
+	};
+	const handleDeclineDeviceCall = async (device) => {
+		await updateDeviceCallState(device.deviceId, {
+			callState: "declined",
+			activeRoomId: "",
+			callId: ""
+		}).catch(() => {});
+	};
+	const handleEndLiveCall = async () => {
+		const targetId = activeDeviceIdRef.current;
+		await disconnectViewer();
+		if (targetId) await updateDeviceCallState(targetId, {
+			callState: "idle",
+			activeRoomId: "",
+			callId: ""
+		}).catch(() => {});
 	};
 	const handleToggleMic = async () => {
 		if (femaleMicRef.current) {
@@ -50272,58 +50482,145 @@ function PublicViewerApp() {
 		children: /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
 			ref: stageRef,
 			className: "relative h-[100dvh] w-full flex items-center justify-center",
-			children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("video", {
-				ref: videoRef,
-				autoPlay: true,
-				playsInline: true,
-				muted,
-				className: "h-full w-full object-contain"
-			}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-				className: "absolute bottom-5 right-5 flex items-center gap-2.5",
-				children: [
-					/* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
-						type: "button",
-						onClick: () => void handleToggleMic(),
-						"aria-label": micActive ? "Mute microphone" : "Unmute microphone",
-						className: `flex h-12 w-12 items-center justify-center rounded-full text-white backdrop-blur-sm transition-colors cursor-pointer ${micActive ? "bg-emerald-600/90 hover:bg-emerald-600" : "bg-black/60 hover:bg-black/80"}`,
-						children: micActive ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Mic, { className: "h-5 w-5" }) : /* @__PURE__ */ (0, import_jsx_runtime.jsx)(MicOff, { className: "h-5 w-5" })
-					}),
-					/* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
-						type: "button",
-						onClick: () => setMuted((prev) => !prev),
-						"aria-label": muted ? "Unmute" : "Mute",
-						className: "flex h-12 w-12 items-center justify-center rounded-full bg-black/60 text-white backdrop-blur-sm hover:bg-black/80 transition-colors cursor-pointer",
-						children: muted ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)(VolumeX, { className: "h-5 w-5" }) : /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Volume2, { className: "h-5 w-5" })
-					}),
-					/* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
-						type: "button",
-						onClick: handleFullscreen,
-						"aria-label": "Fullscreen",
-						className: "flex h-12 w-12 items-center justify-center rounded-full bg-black/60 text-white backdrop-blur-sm hover:bg-black/80 transition-colors cursor-pointer",
-						children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Maximize2, { className: "h-5 w-5" })
-					})
-				]
-			})]
+			children: [
+				/* @__PURE__ */ (0, import_jsx_runtime.jsx)("video", {
+					ref: videoRef,
+					autoPlay: true,
+					playsInline: true,
+					muted,
+					className: "h-full w-full object-contain"
+				}),
+				activeDevice && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+					className: "absolute top-5 left-5 flex items-center gap-2.5 rounded-full bg-black/60 px-3.5 py-2 text-white backdrop-blur-sm",
+					children: [
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)(ProfileAvatar, { className: "h-7 w-7 border" }),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+							className: "text-xs font-semibold",
+							children: activeDevice.name
+						}),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+							className: "text-[11px] font-mono text-white/75",
+							children: activeDevice.deviceId
+						})
+					]
+				}),
+				/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+					className: "absolute bottom-5 right-5 flex items-center gap-2.5",
+					children: [
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
+							type: "button",
+							onClick: () => void handleToggleMic(),
+							"aria-label": micActive ? "Mute microphone" : "Unmute microphone",
+							className: `flex h-12 w-12 items-center justify-center rounded-full text-white backdrop-blur-sm transition-colors cursor-pointer ${micActive ? "bg-emerald-600/90 hover:bg-emerald-600" : "bg-black/60 hover:bg-black/80"}`,
+							children: micActive ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Mic, { className: "h-5 w-5" }) : /* @__PURE__ */ (0, import_jsx_runtime.jsx)(MicOff, { className: "h-5 w-5" })
+						}),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
+							type: "button",
+							onClick: () => setMuted((prev) => !prev),
+							"aria-label": muted ? "Unmute" : "Mute",
+							className: "flex h-12 w-12 items-center justify-center rounded-full bg-black/60 text-white backdrop-blur-sm hover:bg-black/80 transition-colors cursor-pointer",
+							children: muted ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)(VolumeX, { className: "h-5 w-5" }) : /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Volume2, { className: "h-5 w-5" })
+						}),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
+							type: "button",
+							onClick: handleFullscreen,
+							"aria-label": "Fullscreen",
+							className: "flex h-12 w-12 items-center justify-center rounded-full bg-black/60 text-white backdrop-blur-sm hover:bg-black/80 transition-colors cursor-pointer",
+							children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Maximize2, { className: "h-5 w-5" })
+						}),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
+							type: "button",
+							onClick: () => void handleEndLiveCall(),
+							"aria-label": "End Call",
+							className: "flex h-12 w-12 items-center justify-center rounded-full bg-red-600 text-white hover:bg-red-700 transition-colors cursor-pointer",
+							children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(PhoneOff, { className: "h-5 w-5" })
+						})
+					]
+				})
+			]
 		})
+	});
+	const incomingFromApp = devices.find((d) => d.callState === "calling_web" && d.activeRoomId);
+	if (incomingFromApp) return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("main", {
+		className: "min-h-[100dvh] bg-[#0B1120] text-white flex flex-col items-center justify-center p-6 gap-10",
+		children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+			className: "flex flex-col items-center gap-4 text-center",
+			children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(ProfileAvatar, { className: "h-24 w-24" }), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { children: [
+				/* @__PURE__ */ (0, import_jsx_runtime.jsx)("h1", {
+					className: "text-xl font-bold tracking-tight",
+					children: incomingFromApp.name
+				}),
+				/* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
+					className: "mt-1 text-sm text-emerald-400 font-medium",
+					children: "Incoming Video Call"
+				}),
+				/* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
+					className: "mt-1 text-xs font-mono text-white/70",
+					children: incomingFromApp.deviceId
+				})
+			] })]
+		}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+			className: "flex items-center gap-8",
+			children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
+				type: "button",
+				onClick: () => void handleDeclineDeviceCall(incomingFromApp),
+				"aria-label": "Decline",
+				className: "flex h-16 w-16 items-center justify-center rounded-full bg-red-600 text-white hover:bg-red-700 transition-colors cursor-pointer",
+				children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(PhoneOff, { className: "h-7 w-7" })
+			}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
+				type: "button",
+				onClick: () => void handleAcceptDeviceCall(incomingFromApp),
+				"aria-label": "Receive",
+				className: "flex h-16 w-16 items-center justify-center rounded-full bg-emerald-600 text-white hover:bg-emerald-700 transition-colors cursor-pointer",
+				children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Phone, { className: "h-7 w-7" })
+			})]
+		})]
 	});
 	return /* @__PURE__ */ (0, import_jsx_runtime.jsx)("main", {
 		className: "min-h-[100dvh] bg-[#F7F8FA] flex items-center justify-center p-6",
-		children: !ringingCallId ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
-			type: "button",
-			onClick: () => void handleRingDevice(),
-			className: "inline-flex min-h-[56px] items-center gap-3 rounded-2xl bg-emerald-600 px-8 py-4 text-base font-semibold text-white shadow-sm hover:bg-emerald-700 active:scale-[0.99] transition-all cursor-pointer whitespace-nowrap",
-			children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(PhoneCall, { className: "h-5 w-5" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Call" })]
-		}) : /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-			className: "flex flex-col items-center gap-4",
-			children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
-				className: "text-sm font-medium text-slate-700",
-				children: "Ringing..."
-			}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
-				type: "button",
-				onClick: () => void handleCancelCall(),
-				className: "inline-flex min-h-[52px] items-center gap-2.5 rounded-2xl bg-red-600 px-7 py-3.5 text-sm font-semibold text-white hover:bg-red-700 transition-colors cursor-pointer whitespace-nowrap",
-				children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(PhoneOff, { className: "h-4 w-4" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Cancel" })]
-			})]
+		children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+			className: "w-full max-w-md space-y-3",
+			children: devices.length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+				className: "rounded-2xl border border-slate-200 bg-white p-8 text-center",
+				children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(ProfileAvatar, { className: "mx-auto h-16 w-16" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
+					className: "mt-4 text-sm font-medium text-slate-600",
+					children: "Open Chat meet on your phone to connect"
+				})]
+			}) : devices.map((device) => {
+				const isRinging = device.callState === "ringing_device";
+				const isDeviceLive = device.callState === "live" && Boolean(device.activeRoomId);
+				return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+					className: "flex items-center justify-between gap-4 rounded-2xl border border-slate-200 bg-white p-4 shadow-sm",
+					children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+						className: "flex min-w-0 items-center gap-3.5",
+						children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(ProfileAvatar, { className: "h-14 w-14 border-2" }), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+							className: "min-w-0",
+							children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
+								className: "truncate text-base font-bold text-slate-900",
+								children: device.name
+							}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
+								className: "truncate text-xs font-mono text-slate-500",
+								children: device.deviceId
+							})]
+						})]
+					}), isRinging ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
+						type: "button",
+						onClick: () => void handleCancelRing(device),
+						className: "inline-flex min-h-[44px] items-center gap-2 rounded-xl bg-red-600 px-4 py-2.5 text-sm font-semibold text-white hover:bg-red-700 transition-colors cursor-pointer whitespace-nowrap",
+						children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(PhoneOff, { className: "h-4 w-4" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Cancel" })]
+					}) : isDeviceLive ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
+						type: "button",
+						onClick: () => void handleAcceptDeviceCall(device),
+						className: "inline-flex min-h-[44px] items-center gap-2 rounded-xl bg-blue-600 px-4 py-2.5 text-sm font-semibold text-white hover:bg-blue-700 transition-colors cursor-pointer whitespace-nowrap",
+						children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Video, { className: "h-4 w-4" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Join" })]
+					}) : /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
+						type: "button",
+						onClick: () => void handleCallDevice(device),
+						className: "inline-flex min-h-[44px] items-center gap-2 rounded-xl bg-emerald-600 px-5 py-2.5 text-sm font-semibold text-white hover:bg-emerald-700 transition-colors cursor-pointer whitespace-nowrap",
+						children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(PhoneCall, { className: "h-4 w-4" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Call" })]
+					})]
+				}, device.deviceId);
+			})
 		})
 	});
 }

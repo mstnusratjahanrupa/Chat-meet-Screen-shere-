@@ -179,7 +179,6 @@ export async function startFirestoreBroadcast(
       if (stopped) return;
       const receiver = event.receiver as RTCRtpReceiver & {
         playoutDelayHint?: number;
-        jitterBufferTarget?: number;
       };
       if (receiver && 'playoutDelayHint' in receiver) {
         try {
@@ -371,7 +370,6 @@ export async function connectFirestoreViewer(
   pc.ontrack = (event) => {
     const receiver = event.receiver as RTCRtpReceiver & {
       playoutDelayHint?: number;
-      jitterBufferTarget?: number;
     };
     if (receiver && 'playoutDelayHint' in receiver) {
       try {
@@ -568,6 +566,173 @@ export async function connectFirestoreViewer(
       }
     },
   };
+}
+
+export type DeviceCallState =
+  | 'idle'
+  | 'calling_web'
+  | 'ringing_device'
+  | 'live'
+  | 'declined'
+  | 'cancelled';
+
+export interface DeviceProfile {
+  deviceId: string;
+  name: string;
+  scope: 'chatmeet';
+  callState: DeviceCallState;
+  activeRoomId: string;
+  callId: string;
+  updatedAtMs: number;
+}
+
+export async function registerDeviceProfile(deviceId: string, name: string): Promise<void> {
+  const path = `devices/${deviceId}`;
+  const ref = doc(db, 'devices', deviceId);
+
+  try {
+    const snap = await getDoc(ref);
+    if (!snap.exists()) {
+      await setDoc(ref, {
+        deviceId,
+        name: name.slice(0, 80),
+        scope: 'chatmeet',
+        callState: 'idle',
+        activeRoomId: '',
+        callId: '',
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      await updateDoc(ref, {
+        name: name.slice(0, 80),
+        updatedAt: serverTimestamp(),
+      });
+    }
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, path);
+  }
+}
+
+export async function updateDeviceCallState(
+  deviceId: string,
+  patch: {
+    callState: DeviceCallState;
+    activeRoomId?: string;
+    callId?: string;
+    name?: string;
+  },
+): Promise<void> {
+  const path = `devices/${deviceId}`;
+  const ref = doc(db, 'devices', deviceId);
+
+  const payload: Record<string, unknown> = {
+    callState: patch.callState,
+    updatedAt: serverTimestamp(),
+  };
+  if (patch.activeRoomId !== undefined) {
+    payload.activeRoomId = patch.activeRoomId;
+  }
+  if (patch.callId !== undefined) {
+    payload.callId = patch.callId;
+  }
+  if (patch.name !== undefined) {
+    payload.name = patch.name.slice(0, 80);
+  }
+
+  try {
+    await updateDoc(ref, payload);
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, path);
+  }
+}
+
+export function subscribeDeviceProfile(
+  deviceId: string,
+  onUpdate: (profile: DeviceProfile | null) => void,
+  onError?: (err: unknown) => void,
+): Unsubscribe {
+  const path = `devices/${deviceId}`;
+  const ref = doc(db, 'devices', deviceId);
+  return onSnapshot(
+    ref,
+    (snap) => {
+      if (!snap.exists()) {
+        onUpdate(null);
+        return;
+      }
+      const d = snap.data() as {
+        deviceId?: string;
+        name?: string;
+        scope?: 'chatmeet';
+        callState?: DeviceCallState;
+        activeRoomId?: string;
+        callId?: string;
+        updatedAt?: { toMillis?: () => number };
+      };
+      onUpdate({
+        deviceId: d.deviceId || deviceId,
+        name: d.name || 'Israt Jahan',
+        scope: d.scope || 'chatmeet',
+        callState: d.callState || 'idle',
+        activeRoomId: d.activeRoomId || '',
+        callId: d.callId || '',
+        updatedAtMs: d.updatedAt?.toMillis?.() ?? 0,
+      });
+    },
+    (err) => {
+      onError?.(err);
+      handleFirestoreError(err, OperationType.GET, path);
+    },
+  );
+}
+
+export function subscribeAllDevices(
+  onUpdate: (devices: DeviceProfile[]) => void,
+  onError?: (err: unknown) => void,
+): Unsubscribe {
+  const devicesCol = collection(db, 'devices');
+  const q = query(devicesCol, where('scope', '==', 'chatmeet'));
+
+  return onSnapshot(
+    q,
+    (snap) => {
+      const list: DeviceProfile[] = snap.docs.map((docSnap) => {
+        const d = docSnap.data() as {
+          deviceId?: string;
+          name?: string;
+          scope?: 'chatmeet';
+          callState?: DeviceCallState;
+          activeRoomId?: string;
+          callId?: string;
+          updatedAt?: { toMillis?: () => number };
+        };
+        return {
+          deviceId: d.deviceId || docSnap.id,
+          name: d.name || 'Israt Jahan',
+          scope: d.scope || 'chatmeet',
+          callState: d.callState || 'idle',
+          activeRoomId: d.activeRoomId || '',
+          callId: d.callId || '',
+          updatedAtMs: d.updatedAt?.toMillis?.() ?? 0,
+        };
+      });
+
+      list.sort((a, b) => {
+        const rank = (s: DeviceCallState) =>
+          s === 'calling_web' ? 0 : s === 'live' ? 1 : s === 'ringing_device' ? 2 : 3;
+        const rDiff = rank(a.callState) - rank(b.callState);
+        if (rDiff !== 0) return rDiff;
+        return b.updatedAtMs - a.updatedAtMs;
+      });
+
+      onUpdate(list);
+    },
+    (err) => {
+      onError?.(err);
+      handleFirestoreError(err, OperationType.LIST, 'devices');
+    },
+  );
 }
 
 export function subscribeLatestBroadcast(

@@ -1,4 +1,4 @@
-import { a as require_client, i as registerSW, n as App, o as require_react, r as require_jsx_runtime, t as ErrorBoundary } from "./src-DMQ_xy3_.js";
+import { a as require_client, i as registerSW, n as App, o as require_react, r as require_jsx_runtime, t as ErrorBoundary } from "./src-DWILtLVW.js";
 // src/main.tsx
 var import_react = require_react();
 var import_client = require_client();

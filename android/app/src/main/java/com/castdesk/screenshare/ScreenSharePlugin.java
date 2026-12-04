@@ -4,6 +4,7 @@ import android.Manifest;
 import android.app.Activity;
 import android.content.Context;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.media.AudioDeviceInfo;
 import android.media.AudioManager;
 import android.media.Ringtone;
@@ -25,6 +26,7 @@ import com.getcapacitor.annotation.CapacitorPlugin;
 import com.getcapacitor.annotation.Permission;
 import com.getcapacitor.annotation.PermissionCallback;
 
+import java.security.SecureRandom;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 @CapacitorPlugin(
@@ -33,24 +35,33 @@ import java.util.concurrent.atomic.AtomicBoolean;
         @Permission(
             alias = "microphone",
             strings = { Manifest.permission.RECORD_AUDIO }
+        ),
+        @Permission(
+            alias = "notifications",
+            strings = { Manifest.permission.POST_NOTIFICATIONS }
         )
     }
 )
 public class ScreenSharePlugin extends Plugin {
 
     private static final long FRAME_ACK_TIMEOUT_MS = 180L;
+    private static final String DEVICE_ALPHABET = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
 
     private Ringtone activeRingtone;
     private final AtomicBoolean frameInFlight = new AtomicBoolean(false);
     private volatile long lastFrameSentMs = 0L;
+    private String pendingCallAction = null;
+    private String pendingCallId = null;
 
     @Override
     public void load() {
+        CallMonitorService.setAppInForeground(true);
+        captureIntentAction(getActivity() != null ? getActivity().getIntent() : null, false);
+
         ScreenShareService.setFrameListener(new ScreenShareService.FrameListener() {
             @Override
             public void onFrame(String dataUrl, int width, int height) {
                 long now = SystemClock.uptimeMillis();
-                // Backpressure gate: never queue stale frames across the WebView bridge
                 if (frameInFlight.get() && (now - lastFrameSentMs) < FRAME_ACK_TIMEOUT_MS) {
                     return;
                 }
@@ -73,6 +84,77 @@ public class ScreenSharePlugin extends Plugin {
         });
     }
 
+    private void captureIntentAction(Intent intent, boolean notify) {
+        if (intent == null) return;
+        String action = intent.getStringExtra(CallMonitorService.EXTRA_CALL_ACTION);
+        if (CallMonitorService.ACTION_ACCEPT.equals(action)) {
+            String callId = intent.getStringExtra(CallMonitorService.EXTRA_CALL_ID);
+            intent.removeExtra(CallMonitorService.EXTRA_CALL_ACTION);
+            intent.removeExtra(CallMonitorService.EXTRA_CALL_ID);
+            CallMonitorService.stopIncomingNotificationAndRing(getContext());
+
+            if (notify) {
+                JSObject payload = new JSObject();
+                payload.put("action", action);
+                payload.put("callId", callId != null ? callId : "");
+                notifyListeners("nativeCallAction", payload);
+            } else {
+                pendingCallAction = action;
+                pendingCallId = callId != null ? callId : "";
+            }
+        }
+    }
+
+    @Override
+    protected void handleOnNewIntent(Intent intent) {
+        super.handleOnNewIntent(intent);
+        captureIntentAction(intent, true);
+    }
+
+    @Override
+    protected void handleOnResume() {
+        super.handleOnResume();
+        CallMonitorService.setAppInForeground(true);
+        CallMonitorService.stopIncomingNotificationAndRing(getContext());
+    }
+
+    @Override
+    protected void handleOnPause() {
+        CallMonitorService.setAppInForeground(false);
+        super.handleOnPause();
+    }
+
+    @PluginMethod
+    public void getOrCreateDeviceId(PluginCall call) {
+        SharedPreferences prefs = getContext().getSharedPreferences(CallMonitorService.PREFS_NAME, Context.MODE_PRIVATE);
+        String deviceId = prefs.getString(CallMonitorService.KEY_DEVICE_ID, null);
+        if (deviceId == null || deviceId.isEmpty()) {
+            SecureRandom random = new SecureRandom();
+            StringBuilder sb = new StringBuilder("CM-");
+            for (int i = 0; i < 8; i++) {
+                sb.append(DEVICE_ALPHABET.charAt(random.nextInt(DEVICE_ALPHABET.length())));
+            }
+            deviceId = sb.toString();
+            prefs.edit().putString(CallMonitorService.KEY_DEVICE_ID, deviceId).apply();
+        }
+        CallMonitorService.startForDevice(getContext(), deviceId);
+        JSObject ret = new JSObject();
+        ret.put("deviceId", deviceId);
+        call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void consumePendingCallAction(PluginCall call) {
+        JSObject ret = new JSObject();
+        if (pendingCallAction != null) {
+            ret.put("action", pendingCallAction);
+            ret.put("callId", pendingCallId != null ? pendingCallId : "");
+            pendingCallAction = null;
+            pendingCallId = null;
+        }
+        call.resolve(ret);
+    }
+
     @PluginMethod
     public void ackFrame(PluginCall call) {
         frameInFlight.set(false);
@@ -82,9 +164,7 @@ public class ScreenSharePlugin extends Plugin {
     @PluginMethod
     public void ensureAudioPermission(PluginCall call) {
         if (getPermissionState("microphone") == PermissionState.GRANTED) {
-            JSObject ret = new JSObject();
-            ret.put("granted", true);
-            call.resolve(ret);
+            ensureNotificationPermissionIfNeeded(call);
         } else {
             requestPermissionForAlias("microphone", call, "handleAudioPermissionResult");
         }
@@ -93,15 +173,32 @@ public class ScreenSharePlugin extends Plugin {
     @PermissionCallback
     private void handleAudioPermissionResult(PluginCall call) {
         if (call == null) return;
-        boolean granted = getPermissionState("microphone") == PermissionState.GRANTED;
+        ensureNotificationPermissionIfNeeded(call);
+    }
+
+    private void ensureNotificationPermissionIfNeeded(PluginCall call) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
+            && getPermissionState("notifications") != PermissionState.GRANTED) {
+            requestPermissionForAlias("notifications", call, "handleNotificationPermissionResult");
+            return;
+        }
         JSObject ret = new JSObject();
-        ret.put("granted", granted);
+        ret.put("granted", getPermissionState("microphone") == PermissionState.GRANTED);
+        call.resolve(ret);
+    }
+
+    @PermissionCallback
+    private void handleNotificationPermissionResult(PluginCall call) {
+        if (call == null) return;
+        JSObject ret = new JSObject();
+        ret.put("granted", getPermissionState("microphone") == PermissionState.GRANTED);
         call.resolve(ret);
     }
 
     @PluginMethod
     public void startScreenShare(PluginCall call) {
         stopRingtoneInternal();
+        CallMonitorService.stopIncomingNotificationAndRing(getContext());
         frameInFlight.set(false);
         MediaProjectionManager projectionManager =
             (MediaProjectionManager) getContext().getSystemService(Context.MEDIA_PROJECTION_SERVICE);
@@ -175,6 +272,7 @@ public class ScreenSharePlugin extends Plugin {
     @PluginMethod
     public void stopRingtone(PluginCall call) {
         stopRingtoneInternal();
+        CallMonitorService.stopIncomingNotificationAndRing(getContext());
         call.resolve();
     }
 
@@ -219,6 +317,7 @@ public class ScreenSharePlugin extends Plugin {
 
     @Override
     protected void handleOnDestroy() {
+        CallMonitorService.setAppInForeground(false);
         frameInFlight.set(false);
         stopRingtoneInternal();
         setSpeakerphoneAudio(false);

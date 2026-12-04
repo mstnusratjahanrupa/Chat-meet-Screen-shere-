@@ -1,6 +1,8 @@
 import { Capacitor, registerPlugin, type PluginListenerHandle } from '@capacitor/core';
 
 interface ScreenSharePlugin {
+  getOrCreateDeviceId(): Promise<{ deviceId: string }>;
+  consumePendingCallAction(): Promise<{ action?: string; callId?: string }>;
   ensureAudioPermission(): Promise<{ granted: boolean }>;
   ackFrame(): Promise<void>;
   startScreenShare(): Promise<{ started: boolean }>;
@@ -15,12 +17,81 @@ interface ScreenSharePlugin {
     eventName: 'screenStopped',
     listenerFunc: () => void,
   ): Promise<PluginListenerHandle>;
+  addListener(
+    eventName: 'nativeCallAction',
+    listenerFunc: (data: { action: string; callId: string }) => void,
+  ): Promise<PluginListenerHandle>;
 }
 
 const ScreenShare = registerPlugin<ScreenSharePlugin>('ScreenShare');
 
+const DEVICE_STORAGE_KEY = 'chatmeet_device_id';
+const DEVICE_ALPHABET = '23456789ABCDEFGHJKLMNPQRSTUVWXYZ';
+
+function generateFallbackDeviceId(): string {
+  const bytes = new Uint8Array(8);
+  crypto.getRandomValues(bytes);
+  let suffix = '';
+  for (let i = 0; i < 8; i++) {
+    suffix += DEVICE_ALPHABET[bytes[i] % DEVICE_ALPHABET.length];
+  }
+  return `CM-${suffix}`;
+}
+
 export function isNativeAndroidCapacitor(): boolean {
   return Capacitor.isNativePlatform() && Capacitor.getPlatform() === 'android';
+}
+
+export async function getOrCreateAppDeviceId(): Promise<string> {
+  if (isNativeAndroidCapacitor()) {
+    try {
+      const res = await ScreenShare.getOrCreateDeviceId();
+      if (res?.deviceId) {
+        try {
+          localStorage.setItem(DEVICE_STORAGE_KEY, res.deviceId);
+        } catch {
+          // Ignore storage quota
+        }
+        return res.deviceId;
+      }
+    } catch {
+      // Fallback to localStorage below
+    }
+  }
+
+  try {
+    const existing = localStorage.getItem(DEVICE_STORAGE_KEY);
+    if (existing && /^[a-zA-Z0-9_-]{8,64}$/.test(existing)) {
+      return existing;
+    }
+    const created = generateFallbackDeviceId();
+    localStorage.setItem(DEVICE_STORAGE_KEY, created);
+    return created;
+  } catch {
+    return generateFallbackDeviceId();
+  }
+}
+
+export async function consumePendingNativeCallAction(): Promise<{
+  action?: string;
+  callId?: string;
+}> {
+  if (!isNativeAndroidCapacitor()) return {};
+  try {
+    return await ScreenShare.consumePendingCallAction();
+  } catch {
+    return {};
+  }
+}
+
+export async function subscribeNativeCallAction(
+  onAction: (data: { action: string; callId: string }) => void,
+): Promise<() => Promise<void>> {
+  if (!isNativeAndroidCapacitor()) return async () => {};
+  const handle = await ScreenShare.addListener('nativeCallAction', onAction);
+  return async () => {
+    await handle.remove().catch(() => {});
+  };
 }
 
 export async function ensureNativeAudioPermission(): Promise<boolean> {

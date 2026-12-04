@@ -160,7 +160,7 @@
     },
     "CallSignal": {
       "title": "CallSignal",
-      "description": "Single well-known pointer document at /call_signals/latest for ringing the Android app from the viewer website.",
+      "description": "Single well-known pointer document at /call_signals/latest for legacy call ring signaling.",
       "type": "object",
       "properties": {
         "callId": {
@@ -182,6 +182,59 @@
         }
       },
       "required": ["callId", "status", "updatedAt"]
+    },
+    "DeviceProfile": {
+      "title": "DeviceProfile",
+      "description": "Registered Android app device profile identified by a unique persistent deviceId for per-device calling and live screen routing.",
+      "type": "object",
+      "properties": {
+        "deviceId": {
+          "type": "string",
+          "minLength": 8,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Unique persistent device identifier matching the document ID."
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80,
+          "description": "Display profile name for the device."
+        },
+        "scope": {
+          "type": "string",
+          "enum": ["chatmeet"],
+          "description": "Partition scope for listing Chat meet devices."
+        },
+        "callState": {
+          "type": "string",
+          "enum": ["idle", "calling_web", "ringing_device", "live", "declined", "cancelled"],
+          "description": "Bidirectional call state between this device and the website."
+        },
+        "activeRoomId": {
+          "type": "string",
+          "maxLength": 6,
+          "pattern": "^$|^[23456789ABCDEFGHJKLMNPQRSTUVWXYZ]{6}$",
+          "description": "Current 6-char WebRTC room code for this device when calling or live, or empty string when idle."
+        },
+        "callId": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^$|^[a-zA-Z0-9_\\-]{8,64}$",
+          "description": "Identifier for the active call attempt."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the device first registered."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of the latest device status/call update."
+        }
+      },
+      "required": ["deviceId", "name", "scope", "callState", "createdAt", "updatedAt"]
     }
   },
   "firestore": {
@@ -195,7 +248,11 @@
     },
     "/call_signals/{docId}": {
       "schema": { "$ref": "#/entities/CallSignal" },
-      "description": "Single well-known pointer document ('latest') for incoming call ring signaling."
+      "description": "Single well-known pointer document ('latest') for legacy incoming call ring signaling."
+    },
+    "/devices/{deviceId}": {
+      "schema": { "$ref": "#/entities/DeviceProfile" },
+      "description": "Per-phone device profiles and bidirectional call state indexed by unique deviceId."
     },
     "/screen_rooms/{roomId}/viewers/{viewerId}": {
       "schema": { "$ref": "#/entities/RoomViewer" },

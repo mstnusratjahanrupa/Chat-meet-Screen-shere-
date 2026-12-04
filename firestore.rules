@@ -108,6 +108,26 @@ service cloud.firestore {
         && data.createdAt == request.time;
     }
 
+    function isValidDeviceProfile(data, deviceId) {
+      return data.keys().hasAll(['deviceId', 'name', 'scope', 'callState', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['deviceId', 'name', 'scope', 'callState', 'activeRoomId', 'callId', 'createdAt', 'updatedAt'])
+        && data.deviceId is string
+        && data.deviceId == deviceId
+        && isValidPeerId(data.deviceId)
+        && data.name is string
+        && data.name.size() >= 1
+        && data.name.size() <= 80
+        && data.scope is string
+        && data.scope == 'chatmeet'
+        && data.callState is string
+        && data.callState in ['idle', 'calling_web', 'ringing_device', 'live', 'declined', 'cancelled']
+        && (!('activeRoomId' in data) || (data.activeRoomId is string && data.activeRoomId.size() <= 6 && (data.activeRoomId == '' || isValidRoomId(data.activeRoomId))))
+        && (!('callId' in data) || (data.callId is string && data.callId.size() <= 64 && (data.callId == '' || isValidPeerId(data.callId))))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp
+        && data.updatedAt == request.time;
+    }
+
     function isRoomLive(roomId) {
       return exists(/databases/$(database)/documents/screen_rooms/$(roomId))
         && get(/databases/$(database)/documents/screen_rooms/$(roomId)).data.status == 'live';
@@ -185,6 +205,21 @@ service cloud.firestore {
         && data.status in ['idle', 'ringing', 'accepted', 'declined', 'cancelled']
         && data.updatedAt is timestamp
         && data.updatedAt == request.time;
+    }
+
+    match /devices/{deviceId} {
+      allow get: if isValidPeerId(deviceId);
+      allow list: if resource.data.scope == 'chatmeet';
+      allow create: if isValidPeerId(deviceId)
+        && isValidDeviceProfile(incoming(), deviceId)
+        && incoming().createdAt == request.time;
+      allow update: if isValidPeerId(deviceId)
+        && isValidDeviceProfile(incoming(), deviceId)
+        && incoming().deviceId == existing().deviceId
+        && incoming().scope == existing().scope
+        && incoming().createdAt == existing().createdAt
+        && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'callState', 'activeRoomId', 'callId', 'updatedAt']);
+      allow delete: if false;
     }
 
     match /active_broadcast/{docId} {
